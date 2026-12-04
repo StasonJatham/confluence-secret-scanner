@@ -1,0 +1,5 @@
+# Replace these examples with URLs on your Confluence host.
+https://wiki.example.com/pages/viewpage.action?pageId=12345
+https://wiki.example.com/display/DEMO/Example+Page
+https://wiki.example.com/spaces/DEMO/overview
+https://wiki.example.com/dosearchsite.action?queryString=example

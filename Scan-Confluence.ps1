@@ -1,0 +1,1618 @@
+#Requires -Version 5.1
+# Fill in $ConfluenceHost and $ConfluenceToken in the LOCAL SETTINGS below.
+# Set $SeedUrlsFile to a text file with one Confluence page URL per line, or pass -SeedFile.
+# Run the same command again to resume. Keep the CSV and its state journal together.
+[CmdletBinding()]
+param(
+    [uri]$Site,
+    [string]$SpaceKey,
+    [string]$SeedFile,
+    [string]$PageUrl,
+    [string]$StatePath,
+    [string]$OutputPath,
+    [char]$Delimiter = ',',
+    [ValidateRange(1, 60000)][int]$RequestIntervalMs = 500,
+    [ValidateRange(0, 10000)][int]$RequestJitterMs = 250,
+    [ValidateRange(1, 16777216)][int]$MaxAttachmentBytes = 2097152,
+    [switch]$RedactSecrets,
+    [switch]$SelfTest
+)
+
+# ---- LOCAL SETTINGS (edit these values) --------------------------------------
+$ConfluenceHost = 'https://confluence.example.internal' # Include /wiki or other context path, if used.
+$ConfluenceToken = ''                                 # Paste your personal access token here.
+$SeedUrlsFile = ''                                    # Optional: full path to your URL list.
+# -----------------------------------------------------------------------------
+
+$ErrorActionPreference = 'Stop'
+$pacing = @{ Started = $false; Halted = $false }
+$historyRoute = @{ Experimental = $false }
+
+function Get-RetryDelay($Response) {
+    $values = $null
+    if ($Response.Headers -is [Net.WebHeaderCollection]) {
+        $values = $Response.Headers.GetValues('Retry-After')
+    } elseif ($Response.Headers) {
+        [void]$Response.Headers.TryGetValues('Retry-After', [ref]$values)
+    }
+    $value = @($values)[0]
+    $seconds = 0L
+    if ([long]::TryParse($value, [ref]$seconds) -and $seconds -ge 0) { return $seconds }
+    $date = [DateTimeOffset]::MinValue
+    if ([DateTimeOffset]::TryParse($value, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$date)) {
+        return [Math]::Max(0, [Math]::Ceiling(($date - [DateTimeOffset]::UtcNow).TotalSeconds))
+    }
+    return 0
+}
+
+function Read-AttachmentBytes([uri]$Url) {
+    $request = [Net.WebRequest]::CreateHttp($Url)
+    $request.AllowAutoRedirect = $false
+    $request.Timeout = 30000
+    $request.ReadWriteTimeout = 30000
+    $request.Headers['Authorization'] = $headers.Authorization
+    $response = $request.GetResponse()
+    try {
+        if ([int]$response.StatusCode -ne 200) { throw 'Unexpected attachment response.' }
+        if ($response.ContentLength -gt $MaxAttachmentBytes) { throw 'Attachment exceeds the download size limit.' }
+        if ($response.ContentType -match '(?i)^text/html\b') { throw 'Unexpected attachment response.' }
+        $inputStream = $response.GetResponseStream()
+        $buffer = [IO.MemoryStream]::new()
+        try {
+            $chunk = [byte[]]::new(8192)
+            # Read at most one byte past the limit even when Content-Length is absent.
+            while (($read = $inputStream.Read($chunk, 0, [int][Math]::Min(
+                            $chunk.Length, $MaxAttachmentBytes + 1 - $buffer.Length))) -gt 0) {
+                if ($buffer.Length + $read -gt $MaxAttachmentBytes) {
+                    throw 'Attachment exceeds the download size limit.'
+                }
+                $buffer.Write($chunk, 0, $read)
+            }
+            return ,($buffer.ToArray())
+        }
+        finally {
+            $buffer.Dispose()
+            $inputStream.Dispose()
+        }
+    }
+    finally { $response.Dispose() }
+}
+
+function Invoke-Confluence([uri]$Url, [switch]$AsAttachment) {
+    for ($attempt = 0; $attempt -lt 4; $attempt++) {
+        if ($pacing.Halted) { throw 'Confluence asked the crawler to back off. Scan stopped.' }
+        if ($pacing.Started) {
+            $jitter = Get-Random -Minimum 0 -Maximum ($RequestJitterMs + 1)
+            Start-Sleep -Milliseconds ($RequestIntervalMs + $jitter)
+        }
+        $pacing.Started = $true
+        try {
+            if ($AsAttachment) { return ,(Read-AttachmentBytes $Url) }
+            $response = Invoke-WebRequest -Uri $Url -Headers $headers -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30
+            if ([int]$response.StatusCode -ne 200) { throw "HTTP $($response.StatusCode)" }
+            $reader = [IO.StreamReader]::new($response.RawContentStream, [Text.Encoding]::UTF8, $true)
+            try { return ConvertFrom-Json -InputObject ($reader.ReadToEnd()) }
+            finally { $reader.Dispose() }
+        }
+        catch {
+            if ($_.Exception.Message -in 'Attachment exceeds the download size limit.', 'Unexpected attachment response.') {
+                throw
+            }
+            $exception = $_.Exception
+            while ($exception -and -not $exception.Response) { $exception = $exception.InnerException }
+            $errorResponse = $exception.Response
+            $status = [int]$errorResponse.StatusCode
+            $retryDelay = if ($status -in 429, 500, 502, 503, 504) { Get-RetryDelay $errorResponse } else { 0 }
+            if ($errorResponse -is [IDisposable]) { $errorResponse.Dispose() }
+            if ($status -in 429, 500, 502, 503, 504) {
+                $delay = [Math]::Max([Math]::Pow(2, $attempt), $retryDelay)
+                if ($delay -gt 300 -or ($attempt -eq 3 -and $status -in 429, 503)) {
+                    $pacing.Halted = $true
+                    throw 'Confluence asked the crawler to back off. Scan stopped.'
+                }
+                if ($attempt -lt 3) {
+                    Start-Sleep -Seconds ([int]$delay)
+                    continue
+                }
+            }
+            if (($status -eq 0 -or $status -eq 408) -and $attempt -lt 2) {
+                Start-Sleep -Seconds ([int][Math]::Pow(2, $attempt))
+                continue
+            }
+            if ($status -eq 401 -and -not $AsAttachment) { $pacing.Halted = $true }
+            if ($status) { throw "HTTP $status" }
+            throw 'Request failed or returned invalid JSON.'
+        }
+    }
+}
+
+function Get-ResultsPage([uri]$Url, [string]$ExpectedPath) {
+    if ($Url.GetLeftPart([UriPartial]::Authority) -ne $origin -or $Url.UserInfo -or
+        $Url.AbsolutePath.TrimEnd('/') -cne $ExpectedPath -or $Url.Fragment) {
+        throw 'Unexpected pagination destination.'
+    }
+    $payload = Invoke-Confluence $Url
+    if ($null -eq $payload -or -not $payload.PSObject.Properties['results'] -or
+        $payload.results -isnot [array]) {
+        throw 'Expected a paginated results response.'
+    }
+    $nextUri = $null
+    $next = [string]$payload._links.next
+    if ($next) {
+        if ($next.StartsWith('/rest/')) { $next = $base + $next }
+        $nextUri = [uri]::new($Url, $next)
+        if ($nextUri.GetLeftPart([UriPartial]::Authority) -ne $origin -or $nextUri.UserInfo -or
+            $nextUri.AbsolutePath.TrimEnd('/') -cne $ExpectedPath -or $nextUri.Fragment) {
+            throw 'Unexpected pagination destination.'
+        }
+    }
+    @{ Items = $payload.results; Next = $nextUri }
+}
+
+function Get-Results([string]$Endpoint, [string]$Query = '') {
+    $expectedPath = ([uri]$Endpoint).AbsolutePath.TrimEnd('/')
+    $url = [uri]($Endpoint + '?limit=25' + $Query)
+    $visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    while ($url) {
+        if (-not $visited.Add($url.AbsoluteUri)) { throw 'Pagination repeated.' }
+        $page = Get-ResultsPage $url $expectedPath
+        foreach ($entry in $page.Items) { $entry }
+        $url = $page.Next
+    }
+}
+
+function Get-Revisions([long]$PageId) {
+    foreach ($experimental in @($historyRoute.Experimental, (-not $historyRoute.Experimental))) {
+        $endpoint = if ($experimental) { "$base/rest/experimental/content/$PageId/version/" }
+                    else { $api + "content/$PageId/version" }
+        try {
+            $items = @(Get-Results $endpoint)
+            $historyRoute.Experimental = $experimental
+            return $items
+        }
+        catch {
+            if ($_.Exception.Message -notin 'HTTP 404', 'HTTP 405') { throw }
+        }
+    }
+    throw 'Page version listing is unavailable.'
+}
+
+function Get-HistoricalUrl([long]$PageId, [long]$Version) {
+    $api + ('content/{0}?status=historical&version={1}&expand=body.storage,version,space' -f $PageId, $Version)
+}
+
+function Get-PositiveNumber($Value) {
+    $number = 0L
+    if (-not [long]::TryParse([string]$Value, [ref]$number) -or $number -le 0) {
+        throw 'Invalid content ID or version.'
+    }
+    $number
+}
+
+$rules = [ordered]@{
+    aws_access_key_id = '\b(?:AKIA|ASIA)[A-Z0-9]{16}\b'
+    github_token = '\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b'
+    slack_token = '\bxox[baprs]-[A-Za-z0-9-]{10,}'
+    atlassian_token = '\bATATT[A-Za-z0-9_=-]{20,}'
+    bearer_token = '(?i)\bBearer[ \t]+([A-Za-z0-9._~+/-]{20,})'
+    credential_in_url = '(?i)\b[a-z][a-z0-9+.-]*://[^\s:/@<>]+:([^\s/@<>]+)@'
+    matomo_token_auth = '(?i)(?<![\w-])token_auth[ \t"'']*[:=][ \t"'']*([a-z0-9]{32})(?![a-z0-9_-])'
+}
+
+$armoredMaterial = [regex]::new(
+    '(?x)-----BEGIN[ ](?<label>(?:(?:[A-Z0-9]+[ ])*PRIVATE[ ]KEY(?:[ ]BLOCK)?|PGP[ ]PUBLIC[ ]KEY[ ]BLOCK|(?:[A-Z0-9]+[ ])*PUBLIC[ ]KEY|(?:X509[ ]|TRUSTED[ ])?CERTIFICATE|(?:NEW[ ])?CERTIFICATE[ ]REQUEST|PKCS7|PKCS12|OpenVPN[ ](?:Static[ ]key[ ]V1|tls-crypt-v2[ ](?:client|server)[ ]key)))-----(?:(?!-----BEGIN[ ]|-----END[ ])[\s\S])+?-----END[ ]\k<label>-----',
+    [Text.RegularExpressions.RegexOptions]::CultureInvariant, [TimeSpan]::FromSeconds(1))
+$ssh2ArmoredPublic = '---- BEGIN SSH2 PUBLIC KEY ----(?:(?!---- (?:BEGIN|END) SSH2 PUBLIC KEY ----)[\s\S])+?---- END SSH2 PUBLIC KEY ----'
+$sshPublic = '(?<![\w-])(?<algorithm>(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-nistp(?:256|384|521))(?:-cert-v01@openssh\.com)?|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)(?:-cert-v01)?@openssh\.com)[ \t]+(?<encoded>[A-Za-z0-9+/]{20,32768}={0,2})(?![\w+/=])'
+$encodedTls = '(?im)^[ \t]*["'']?(?:tls\.(?:crt|key)|ca\.crt)["'']?[ \t]*:[ \t]*["'']?(?<encoded>[A-Za-z0-9+/]{64,131072}={0,2})(?![A-Za-z0-9+/=])'
+$jwkObject = '\{[^{}]{0,8192}"kty"\s*:\s*"(?:RSA|EC|OKP|oct)"[^{}]{0,8192}\}'
+# Provider patterns adapted from Gitleaks v8.30.1 (license below).
+# Columns: rule ID, regex, capture group (-1 = auto), entropy, keywords, optional allowlist.
+$providerPatterns = @(
+    @('1password-secret-key', '\bA3-[A-Z0-9]{6}-(?:(?:[A-Z0-9]{11})|(?:[A-Z0-9]{6}-[A-Z0-9]{5}))-[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}\b', -1, 3.8, 'a3-'),
+    @('1password-service-account-token', 'ops_eyJ[a-zA-Z0-9+/]{250,}={0,3}', -1, 4, 'ops_'),
+    @('airtable-personnal-access-token', '\b(pat[A-Za-z0-9]{14}\.[a-f0-9]{64})\b', -1, 0, 'pat'),
+    @('algolia-api-key', '(?i)[\w.-]{0,50}?(?:algolia)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'algolia'),
+    @('anthropic-admin-api-key', '\b(sk-ant-admin01-[a-zA-Z0-9_\-]{93}AA)(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'sk-ant-admin01'),
+    @('anthropic-api-key', '\b(sk-ant-api03-[a-zA-Z0-9_\-]{93}AA)(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'sk-ant-api03'),
+    @('artifactory-api-key', '\bAKCp[A-Za-z0-9]{69}\b', -1, 4.5, 'akcp'),
+    @('artifactory-reference-token', '\bcmVmd[A-Za-z0-9]{59}\b', -1, 4.5, 'cmvmd'),
+    @('atlassian-api-token', '(?i)[\w.-]{0,50}?(?:(?-i:ATLASSIAN|[Aa]tlassian)|(?-i:CONFLUENCE|[Cc]onfluence)|(?-i:JIRA|[Jj]ira))(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{20}[a-f0-9]{4})(?:[\x60''"\s;]|\\[nr]|$)|\b(ATATT3[A-Za-z0-9_\-=]{186})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3.5, 'atlassian|confluence|jira|atatt3'),
+    @('aws-amazon-bedrock-api-key-long-lived', '\b(ABSK[A-Za-z0-9+/]{109,269}={0,2})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'absk'),
+    @('azure-ad-client-secret', '(?:^|[\\''"\x60\s>=:(,)])([a-zA-Z0-9_~.]{3}\dQ~[a-zA-Z0-9_~.-]{31,34})(?:$|[\\''"\x60\s<),])', -1, 3, 'q~'),
+    @('bitbucket-client-secret', '(?i)[\w.-]{0,50}?(?:bitbucket)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9=_\-]{64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'bitbucket'),
+    @('cloudflare-api-key', '(?i)[\w.-]{0,50}?(?:cloudflare)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9_-]{40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'cloudflare'),
+    @('cloudflare-global-api-key', '(?i)[\w.-]{0,50}?(?:cloudflare)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-f0-9]{37})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'cloudflare'),
+    @('cloudflare-origin-ca-key', '\b(v1\.0-[a-f0-9]{24}-[a-f0-9]{146})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'cloudflare|v1.0-'),
+    @('cohere-api-token', '[\w.-]{0,50}?(?i:[\w.-]{0,50}?(?:cohere|CO_API_KEY)(?:[ \t\w.-]{0,20})[\s''"]{0,3})(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-zA-Z0-9]{40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 4, 'cohere|co_api_key'),
+    @('confluent-access-token', '(?i)[\w.-]{0,50}?(?:confluent)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{16})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'confluent'),
+    @('confluent-secret-key', '(?i)[\w.-]{0,50}?(?:confluent)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'confluent'),
+    @('databricks-api-token', '\b(dapi[a-f0-9]{32}(?:-\d)?)(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'dapi'),
+    @('datadog-access-token', '(?i)[\w.-]{0,50}?(?:datadog)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'datadog'),
+    @('digitalocean-access-token', '\b(doo_v1_[a-f0-9]{64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'doo_v1_'),
+    @('digitalocean-pat', '\b(dop_v1_[a-f0-9]{64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'dop_v1_'),
+    @('digitalocean-refresh-token', '(?i)\b(dor_v1_[a-f0-9]{64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'dor_v1_'),
+    @('discord-api-token', '(?i)[\w.-]{0,50}?(?:discord)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-f0-9]{64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'discord'),
+    @('discord-client-secret', '(?i)[\w.-]{0,50}?(?:discord)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9=_\-]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'discord'),
+    @('doppler-api-token', 'dp\.pt\.(?i)[a-z0-9]{43}', -1, 2, 'dp.pt.'),
+    @('dropbox-long-lived-api-token', '(?i)[\w.-]{0,50}?(?:dropbox)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{11}(AAAAAAAAAA)[a-z0-9\-_=]{43})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'dropbox'),
+    @('dropbox-short-lived-api-token', '(?i)[\w.-]{0,50}?(?:dropbox)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(sl\.[a-z0-9\-=_]{135})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'dropbox'),
+    @('fastly-api-token', '(?i)[\w.-]{0,50}?(?:fastly)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9=_\-]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'fastly'),
+    @('gcp-api-key', '\b(AIza[\w-]{35})(?:[\x60''"\s;]|\\[nr]|$)', -1, 4, 'aiza'),
+    @('gitlab-cicd-job-token', 'glcbt-[0-9a-zA-Z]{1,5}_[0-9a-zA-Z_-]{20}', -1, 3, 'glcbt-'),
+    @('gitlab-deploy-token', 'gldt-[0-9a-zA-Z_\-]{20}', -1, 3, 'gldt-'),
+    @('gitlab-feed-token', 'glft-[0-9a-zA-Z_\-]{20}', -1, 3, 'glft-'),
+    @('gitlab-kubernetes-agent-token', 'glagent-[0-9a-zA-Z_\-]{50}', -1, 3, 'glagent-'),
+    @('gitlab-oauth-app-secret', 'gloas-[0-9a-zA-Z_\-]{64}', -1, 3, 'gloas-'),
+    @('gitlab-pat', 'glpat-[A-Za-z0-9_-]{20}(?![A-Za-z0-9_-]|\.[0-9a-z]{9}\b)', -1, 3, 'glpat-'),
+    @('gitlab-pat-routable', '\bglpat-[0-9a-zA-Z_-]{27,300}\.[0-9a-z]{2}[0-9a-z]{7}\b', -1, 4, 'glpat-'),
+    @('gitlab-runner-authentication-token', 'glrt-[0-9a-zA-Z_\-]{20}', -1, 3, 'glrt-'),
+    @('gitlab-runner-authentication-token-routable', '\bglrt-t\d_[0-9a-zA-Z_\-]{27,300}\.[0-9a-z]{2}[0-9a-z]{7}\b', -1, 4, 'glrt-'),
+    @('gitlab-scim-token', 'glsoat-[0-9a-zA-Z_\-]{20}', -1, 3, 'glsoat-'),
+    @('gitlab-session-cookie', '_gitlab_session=[0-9a-z]{32}', -1, 3, '_gitlab_session='),
+    @('grafana-api-key', '(?i)\b(eyJrIjoi[A-Za-z0-9]{70,400}={0,3})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'eyjrijoi'),
+    @('grafana-cloud-api-token', '(?i)\b(glc_[A-Za-z0-9+/]{32,400}={0,3})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'glc_'),
+    @('grafana-service-account-token', '(?i)\b(glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'glsa_'),
+    @('hashicorp-tf-api-token', '(?i)[a-z0-9]{14}\.(?-i:atlasv1)\.[a-z0-9\-_=]{60,70}', -1, 3.5, 'atlasv1'),
+    @('heroku-api-key-v2', '\b((HRKU-AA[0-9a-zA-Z_-]{58}))(?:[\x60''"\s;]|\\[nr]|$)', -1, 4, 'hrku-aa'),
+    @('huggingface-access-token', '\b(hf_(?i:[a-z]{34}))(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'hf_'),
+    @('huggingface-organization-api-token', '\b(api_org_(?i:[a-z]{34}))(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'api_org_'),
+    @('jfrog-api-key', '(?i)[\w.-]{0,50}?(?:jfrog|artifactory|bintray|xray)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{73})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'jfrog|artifactory|bintray|xray'),
+    @('jfrog-identity-token', '(?i)[\w.-]{0,50}?(?:jfrog|artifactory|bintray|xray)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'jfrog|artifactory|bintray|xray'),
+    @('jwt', '\b(ey[a-zA-Z0-9]{17,}\.ey[a-zA-Z0-9\/\\_-]{17,}\.(?:[a-zA-Z0-9\/\\_-]{10,}={0,2})?)(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'ey'),
+    @('launchdarkly-access-token', '(?i)[\w.-]{0,50}?(?:launchdarkly)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9=_\-]{40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'launchdarkly'),
+    @('linear-api-key', 'lin_api_(?i)[a-z0-9]{40}', -1, 2, 'lin_api_'),
+    @('linear-client-secret', '(?i)[\w.-]{0,50}?(?:linear)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-f0-9]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'linear'),
+    @('mailchimp-api-key', '(?i)[\w.-]{0,50}?(?:MailchimpSDK.initialize|mailchimp)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-f0-9]{32}-us\d\d)(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'mailchimp'),
+    @('mailgun-private-api-token', '(?i)[\w.-]{0,50}?(?:mailgun)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(key-[a-f0-9]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'mailgun'),
+    @('mailgun-signing-key', '(?i)[\w.-]{0,50}?(?:mailgun)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-h0-9]{32}-[a-h0-9]{8}-[a-h0-9]{8})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'mailgun'),
+    @('mattermost-access-token', '(?i)[\w.-]{0,50}?(?:mattermost)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{26})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'mattermost'),
+    @('microsoft-teams-webhook', 'https://[a-z0-9]+\.webhook\.office\.com/webhookb2/[a-z0-9]{8}-([a-z0-9]{4}-){3}[a-z0-9]{12}@[a-z0-9]{8}-([a-z0-9]{4}-){3}[a-z0-9]{12}/IncomingWebhook/[a-z0-9]{32}/[a-z0-9]{8}-([a-z0-9]{4}-){3}[a-z0-9]{12}', 0, 0, 'webhook.office.com|webhookb2|incomingwebhook'),
+    @('netlify-access-token', '(?i)[\w.-]{0,50}?(?:netlify)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9=_\-]{40,46})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'netlify'),
+    @('notion-api-token', '\b(ntn_[0-9]{11}[A-Za-z0-9]{32}[A-Za-z0-9]{3})(?:[\x60''"\s;]|\\[nr]|$)', -1, 4, 'ntn_'),
+    @('npm-access-token', '(?i)\b(npm_[a-z0-9]{36})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'npm_'),
+    @('octopus-deploy-api-key', '\b(API-[A-Z0-9]{26})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'api-'),
+    @('okta-access-token', '[\w.-]{0,50}?(?i:[\w.-]{0,50}?(?:(?-i:[Oo]kta|OKTA))(?:[ \t\w.-]{0,20})[\s''"]{0,3})(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(00[\w=\-]{40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 4, 'okta'),
+    @('openai-api-key', '\b(sk-(?:proj|svcacct|admin)-(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})T3BlbkFJ(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})\b|sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 't3blbkfj'),
+    @('planetscale-api-token', '\b(pscale_tkn_(?i)[\w=\.-]{32,64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'pscale_tkn_'),
+    @('planetscale-oauth-token', '\b(pscale_oauth_[\w=\.-]{32,64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'pscale_oauth_'),
+    @('planetscale-password', '(?i)\b(pscale_pw_(?i)[\w=\.-]{32,64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'pscale_pw_'),
+    @('postman-api-token', '\b(PMAK-(?i)[a-f0-9]{24}\-[a-f0-9]{34})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'pmak-'),
+    @('pulumi-api-token', '\b(pul-[a-f0-9]{40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'pul-'),
+    @('pypi-upload-token', 'pypi-AgEIcHlwaS5vcmc[\w-]{50,1000}', -1, 3, 'pypi-ageichlwas5vcmc'),
+    @('sendgrid-api-token', '\b(SG\.(?i)[a-z0-9=_\-\.]{66})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'sg.'),
+    @('sentry-access-token', '(?i)[\w.-]{0,50}?(?:sentry)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-f0-9]{64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'sentry'),
+    @('sentry-org-token', '\bsntrys_eyJpYXQiO[a-zA-Z0-9+/]{10,200}(?:LCJyZWdpb25fdXJs|InJlZ2lvbl91cmwi|cmVnaW9uX3VybCI6)[a-zA-Z0-9+/]{10,200}={0,2}_[a-zA-Z0-9+/]{43}(?=[^a-zA-Z0-9+/]|\z)', -1, 4.5, 'sntrys_eyjpyxqio'),
+    @('sentry-user-token', '\b(sntryu_[a-f0-9]{64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3.5, 'sntryu_'),
+    @('shopify-access-token', 'shpat_[a-fA-F0-9]{32}', -1, 2, 'shpat_'),
+    @('shopify-custom-access-token', 'shpca_[a-fA-F0-9]{32}', -1, 2, 'shpca_'),
+    @('shopify-private-app-access-token', 'shppa_[a-fA-F0-9]{32}', -1, 2, 'shppa_'),
+    @('shopify-shared-secret', 'shpss_[a-fA-F0-9]{32}', -1, 2, 'shpss_'),
+    @('slack-app-token', '(?i)xapp-\d-[A-Z0-9]+-\d+-[a-z0-9]+', -1, 2, 'xapp'),
+    @('slack-config-access-token', '(?i)xoxe.xox[bp]-\d-[A-Z0-9]{163,166}', -1, 2, 'xoxe.xoxb-|xoxe.xoxp-'),
+    @('slack-config-refresh-token', '(?i)xoxe-\d-[A-Z0-9]{146}', -1, 2, 'xoxe-'),
+    @('slack-webhook-url', '(?:https?://)?hooks.slack.com/(?:services|workflows|triggers)/[A-Za-z0-9+/]{43,56}', -1, 0, 'hooks.slack.com'),
+    @('snyk-api-token', '(?i)[\w.-]{0,50}?(?:snyk[_.-]?(?:(?:api|oauth)[_.-]?)?(?:key|token))(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'snyk'),
+    @('sonar-api-token', '(?i)[\w.-]{0,50}?(?:sonar[_.-]?(login|token))(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}((?:squ_|sqp_|sqa_)?[a-z0-9=_\-]{40})(?:[\x60''"\s;]|\\[nr]|$)', 2, 0, 'sonar'),
+    @('square-access-token', '\b((?:EAAA|sq0atp-)[\w-]{22,60})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'sq0atp-|eaaa'),
+    @('stripe-access-token', '\b((?:sk|rk)_(?:test|live|prod)_[a-zA-Z0-9]{10,99})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'sk_test|sk_live|sk_prod|rk_test|rk_live|rk_prod'),
+    @('telegram-bot-api-token', '(?i)[\w.-]{0,50}?(?:telegr)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([0-9]{5,16}:(?-i:A)[a-z0-9_\-]{34})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'telegr'),
+    @('twilio-api-key', 'SK[0-9a-fA-F]{32}', -1, 3, 'sk'),
+    @('vault-batch-token', '\b(hvb\.[\w-]{138,300})(?:[\x60''"\s;]|\\[nr]|$)', -1, 4, 'hvb.'),
+    @('vault-service-token', '\b((?:hvs\.[\w-]{90,120}|s\.(?i:[a-z0-9]{24})))(?:[\x60''"\s;]|\\[nr]|$)', -1, 3.5, 'hvs.|s.', @('s\.[A-Za-z]{24}')),
+    @('adafruit-api-key', '(?i)[\w.-]{0,50}?(?:adafruit)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9_-]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'adafruit'),
+    @('adobe-client-secret', '\b(p8e-(?i)[a-z0-9]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'p8e-'),
+    @('age-secret-key', 'AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}', -1, 0, 'age-secret-key-1'),
+    @('airtable-api-key', '(?i)[\w.-]{0,50}?(?:airtable)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{17})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'airtable'),
+    @('alibaba-secret-key', '(?i)[\w.-]{0,50}?(?:alibaba)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{30})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'alibaba'),
+    @('asana-client-secret', '(?i)[\w.-]{0,50}?(?:asana)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'asana'),
+    @('authress-service-client-access-key', '\b((?:sc|ext|scauth|authress)_(?i)[a-z0-9]{5,30}\.[a-z0-9]{4,6}\.(?-i:acc)[_-][a-z0-9-]{10,32}\.[a-z0-9+/_=-]{30,120})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'sc_|ext_|scauth_|authress_'),
+    @('beamer-api-token', '(?i)[\w.-]{0,50}?(?:beamer)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(b_[a-z0-9=_\-]{44})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'beamer'),
+    @('bittrex-secret-key', '(?i)[\w.-]{0,50}?(?:bittrex)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'bittrex'),
+    @('cisco-meraki-api-key', '[\w.-]{0,50}?(?i:[\w.-]{0,50}?(?:(?-i:[Mm]eraki|MERAKI))(?:[ \t\w.-]{0,20})[\s''"]{0,3})(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([0-9a-f]{40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'meraki'),
+    @('clickhouse-cloud-api-secret-key', '\b(4b1d[A-Za-z0-9]{38})\b', -1, 3, '4b1d'),
+    @('clojars-api-token', '(?i)CLOJARS_[a-z0-9]{60}', -1, 2, 'clojars_'),
+    @('codecov-access-token', '(?i)[\w.-]{0,50}?(?:codecov)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'codecov'),
+    @('coinbase-access-token', '(?i)[\w.-]{0,50}?(?:coinbase)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9_-]{64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'coinbase'),
+    @('contentful-delivery-api-token', '(?i)[\w.-]{0,50}?(?:contentful)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9=_\-]{43})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'contentful'),
+    @('curl-auth-header', '\bcurl\b(?:.*?|.*?(?:[\r\n]{1,2}.*?){1,5})[ \t\n\r](?:-H|--header)(?:=|[ \t]{0,5})(?:"(?i)(?:Authorization:[ \t]{0,5}(?:Basic[ \t]([a-z0-9+/]{8,}={0,3})|(?:Bearer|(?:Api-)?Token)[ \t]([\w=~@.+/-]{8,})|([\w=~@.+/-]{8,}))|(?:(?:X-(?:[a-z]+-)?)?(?:Api-?)?(?:Key|Token)):[ \t]{0,5}([\w=~@.+/-]{8,}))"|''(?i)(?:Authorization:[ \t]{0,5}(?:Basic[ \t]([a-z0-9+/]{8,}={0,3})|(?:Bearer|(?:Api-)?Token)[ \t]([\w=~@.+/-]{8,})|([\w=~@.+/-]{8,}))|(?:(?:X-(?:[a-z]+-)?)?(?:Api-?)?(?:Key|Token)):[ \t]{0,5}([\w=~@.+/-]{8,}))'')(?:\B|\s|\z)', -1, 2.75, 'curl'),
+    @('defined-networking-api-token', '(?i)[\w.-]{0,50}?(?:dnkey)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(dnkey-[a-z0-9=_\-]{26}-[a-z0-9=_\-]{52})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'dnkey'),
+    @('droneci-access-token', '(?i)[\w.-]{0,50}?(?:droneci)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'droneci'),
+    @('dropbox-api-token', '(?i)[\w.-]{0,50}?(?:dropbox)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{15})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'dropbox'),
+    @('duffel-api-token', 'duffel_(?:test|live)_(?i)[a-z0-9_\-=]{43}', -1, 2, 'duffel_'),
+    @('dynatrace-api-token', 'dt0c01\.(?i)[a-z0-9]{24}\.[a-z0-9]{64}', -1, 4, 'dt0c01.'),
+    @('easypost-api-token', '\bEZAK(?i)[a-z0-9]{54}\b', -1, 2, 'ezak'),
+    @('easypost-test-api-token', '\bEZTK(?i)[a-z0-9]{54}\b', -1, 2, 'eztk'),
+    @('etsy-access-token', '(?i)[\w.-]{0,50}?(?:(?-i:ETSY|[Ee]tsy))(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{24})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'etsy'),
+    @('facebook-access-token', '(?i)\b(\d{15,16}(\||%)[0-9a-z\-_]{27,40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'facebook'),
+    @('facebook-page-access-token', '\b(EAA[MC](?i)[a-z0-9]{100,})(?:[\x60''"\s;]|\\[nr]|$)', -1, 4, 'eaam|eaac'),
+    @('facebook-secret', '(?i)[\w.-]{0,50}?(?:facebook)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-f0-9]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'facebook'),
+    @('finicity-api-token', '(?i)[\w.-]{0,50}?(?:finicity)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-f0-9]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'finicity'),
+    @('finicity-client-secret', '(?i)[\w.-]{0,50}?(?:finicity)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{20})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'finicity'),
+    @('finnhub-access-token', '(?i)[\w.-]{0,50}?(?:finnhub)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{20})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'finnhub'),
+    @('flickr-access-token', '(?i)[\w.-]{0,50}?(?:flickr)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'flickr'),
+    @('flutterwave-encryption-key', 'FLWSECK_TEST-(?i)[a-h0-9]{12}', -1, 2, 'flwseck_test'),
+    @('flutterwave-secret-key', 'FLWSECK_TEST-(?i)[a-h0-9]{32}-X', -1, 2, 'flwseck_test'),
+    @('flyio-access-token', '\b((?:fo1_[\w-]{43}|fm1[ar]_[a-zA-Z0-9+\/]{100,}={0,3}|fm2_[a-zA-Z0-9+\/]{100,}={0,3}))(?:[\x60''"\s;]|\\[nr]|$)', -1, 4, 'fo1_|fm1|fm2_'),
+    @('frameio-api-token', 'fio-u-(?i)[a-z0-9\-_=]{64}', -1, 0, 'fio-u-'),
+    @('freshbooks-access-token', '(?i)[\w.-]{0,50}?(?:freshbooks)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'freshbooks'),
+    @('gitlab-incoming-mail-token', 'glimt-[0-9a-zA-Z_\-]{25}', -1, 3, 'glimt-'),
+    @('gitlab-ptt', 'glptt-[0-9a-f]{40}', -1, 3, 'glptt-'),
+    @('gitlab-rrt', 'GR1348941[\w-]{20}', -1, 3, 'gr1348941'),
+    @('gitter-access-token', '(?i)[\w.-]{0,50}?(?:gitter)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9_-]{40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'gitter'),
+    @('gocardless-api-token', '(?i)[\w.-]{0,50}?(?:gocardless)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(live_(?i)[a-z0-9\-_=]{40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'live_|gocardless'),
+    @('harness-api-key', '(?:pat|sat)\.[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9]{24}\.[a-zA-Z0-9]{20}', -1, 0, 'pat.|sat.'),
+    @('hubspot-api-key', '(?i)[\w.-]{0,50}?(?:hubspot)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'hubspot'),
+    @('infracost-api-token', '\b(ico-[a-zA-Z0-9]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'ico-'),
+    @('intercom-api-key', '(?i)[\w.-]{0,50}?(?:intercom)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9=_\-]{60})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'intercom'),
+    @('intra42-client-secret', '\b(s-s4t2(?:ud|af)-(?i)[abcdef0123456789]{64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'intra|s-s4t2ud-|s-s4t2af-'),
+    @('kraken-access-token', '(?i)[\w.-]{0,50}?(?:kraken)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9\/=_\+\-]{80,90})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'kraken'),
+    @('kucoin-access-token', '(?i)[\w.-]{0,50}?(?:kucoin)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-f0-9]{24})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'kucoin'),
+    @('kucoin-secret-key', '(?i)[\w.-]{0,50}?(?:kucoin)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'kucoin'),
+    @('linkedin-client-secret', '(?i)[\w.-]{0,50}?(?:linked[_-]?in)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{16})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'linkedin|linked_in|linked-in'),
+    @('lob-api-key', '(?i)[\w.-]{0,50}?(?:lob)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}((live|test)_[a-f0-9]{35})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'test_|live_'),
+    @('looker-client-secret', '(?i)[\w.-]{0,50}?(?:looker)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{24})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'looker'),
+    @('maxmind-license-key', '\b([A-Za-z0-9]{6}_[A-Za-z0-9]{29}_mmk)(?:[\x60''"\s;]|\\[nr]|$)', -1, 4, '_mmk'),
+    @('messagebird-api-token', '(?i)[\w.-]{0,50}?(?:message[_-]?bird)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{25})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'messagebird|message-bird|message_bird'),
+    @('new-relic-insert-key', '(?i)[\w.-]{0,50}?(?:new-relic|newrelic|new_relic)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(NRII-[a-z0-9-]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'nrii-'),
+    @('new-relic-user-api-key', '(?i)[\w.-]{0,50}?(?:new-relic|newrelic|new_relic)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(NRAK-[a-z0-9]{27})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'nrak'),
+    @('nytimes-access-token', '(?i)[\w.-]{0,50}?(?:nytimes|new-york-times,|newyorktimes)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9=_\-]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'nytimes|new-york-times|newyorktimes'),
+    @('openshift-user-token', '\b(sha256~[\w-]{43})(?:[^\w-]|\z)', -1, 3.5, 'sha256~'),
+    @('perplexity-api-key', '\b(pplx-[a-zA-Z0-9]{48})(?:[\x60''"\s;]|\\[nr]|$|\b)', -1, 4, 'pplx-'),
+    @('plaid-api-token', '(?i)[\w.-]{0,50}?(?:plaid)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(access-(?:sandbox|development|production)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'plaid'),
+    @('plaid-secret-key', '(?i)[\w.-]{0,50}?(?:plaid)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{30})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3.5, 'plaid'),
+    @('prefect-api-token', '\b(pnu_[a-zA-Z0-9]{36})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'pnu_'),
+    @('privateai-api-token', '[\w.-]{0,50}?(?i:[\w.-]{0,50}?(?:private[_-]?ai)(?:[ \t\w.-]{0,20})[\s''"]{0,3})(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{32})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'privateai|private_ai|private-ai'),
+    @('rapidapi-access-token', '(?i)[\w.-]{0,50}?(?:rapidapi)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9_-]{50})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'rapidapi'),
+    @('readme-api-token', '\b(rdme_[a-z0-9]{70})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'rdme_'),
+    @('rubygems-api-token', '\b(rubygems_[a-f0-9]{48})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'rubygems_'),
+    @('scalingo-api-token', '\b(tk-us-[\w-]{48})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'tk-us-'),
+    @('sendbird-access-token', '(?i)[\w.-]{0,50}?(?:sendbird)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-f0-9]{40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'sendbird'),
+    @('sendinblue-api-token', '\b(xkeysib-[a-f0-9]{64}\-(?i)[a-z0-9]{16})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'xkeysib-'),
+    @('settlemint-application-access-token', '\b(sm_aat_[a-zA-Z0-9]{16})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'sm_aat'),
+    @('settlemint-personal-access-token', '\b(sm_pat_[a-zA-Z0-9]{16})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'sm_pat'),
+    @('settlemint-service-access-token', '\b(sm_sat_[a-zA-Z0-9]{16})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'sm_sat'),
+    @('shippo-api-token', '\b(shippo_(?:live|test)_[a-fA-F0-9]{40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 2, 'shippo_'),
+    @('sidekiq-secret', '(?i)[\w.-]{0,50}?(?:BUNDLE_ENTERPRISE__CONTRIBSYS__COM|BUNDLE_GEMS__CONTRIBSYS__COM)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-f0-9]{8}:[a-f0-9]{8})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'bundle_enterprise__contribsys__com|bundle_gems__contribsys__com'),
+    @('sourcegraph-access-token', '(?i)\b(\b(sgp_(?:[a-fA-F0-9]{16}|local)_[a-fA-F0-9]{40}|sgp_[a-fA-F0-9]{40}|[a-fA-F0-9]{40})\b)(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'sgp_|sourcegraph'),
+    @('squarespace-access-token', '(?i)[\w.-]{0,50}?(?:squarespace)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'squarespace'),
+    @('sumologic-access-token', '(?i)[\w.-]{0,50}?(?:(?-i:[Ss]umo|SUMO))(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{64})(?:[\x60''"\s;]|\\[nr]|$)', -1, 3, 'sumo'),
+    @('travisci-access-token', '(?i)[\w.-]{0,50}?(?:travis)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{22})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'travis'),
+    @('twitch-api-token', '(?i)[\w.-]{0,50}?(?:twitch)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{30})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'twitch'),
+    @('twitter-access-secret', '(?i)[\w.-]{0,50}?(?:twitter)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{45})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'twitter'),
+    @('twitter-access-token', '(?i)[\w.-]{0,50}?(?:twitter)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([0-9]{15,25}-[a-zA-Z0-9]{20,40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'twitter'),
+    @('twitter-api-key', '(?i)[\w.-]{0,50}?(?:twitter)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{25})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'twitter'),
+    @('twitter-api-secret', '(?i)[\w.-]{0,50}?(?:twitter)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{50})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'twitter'),
+    @('twitter-bearer-token', '(?i)[\w.-]{0,50}?(?:twitter)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(A{22}[a-zA-Z0-9%]{80,100})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'twitter'),
+    @('typeform-api-token', '(?i)[\w.-]{0,50}?(?:typeform)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(tfp_[a-z0-9\-_\.=]{59})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'tfp_'),
+    @('yandex-access-token', '(?i)[\w.-]{0,50}?(?:yandex)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(t1\.[A-Z0-9a-z_-]+[=]{0,2}\.[A-Z0-9a-z_-]{86}[=]{0,2})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'yandex'),
+    @('yandex-api-key', '(?i)[\w.-]{0,50}?(?:yandex)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(AQVN[A-Za-z0-9_\-]{35,38})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'yandex'),
+    @('yandex-aws-access-token', '(?i)[\w.-]{0,50}?(?:yandex)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(YC[a-zA-Z0-9_\-]{38})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'yandex'),
+    @('zendesk-secret-key', '(?i)[\w.-]{0,50}?(?:zendesk)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'zendesk'),
+    # Adapted from Mazen Ahmed and contributors, Secrets Patterns DB (CC BY 4.0).
+    # https://github.com/mazen160/secrets-patterns-db/tree/24984df1a3f78475132ed183cebce4452b601161
+    # https://creativecommons.org/licenses/by/4.0/
+    # Adaptations include .NET syntax, match boundaries, case handling, and entropy thresholds.
+    @('aws-appsync-api-key', '(?<![A-Za-z0-9_-])da2-[a-z0-9]{26}(?![A-Za-z0-9_-])', -1, 3, 'da2-'),
+    @('aws-mws-token', '(?<![A-Za-z0-9_-])amzn\.mws\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9_-])', -1, 3, 'amzn.mws.'),
+    @('braintree-production-token', '(?<![A-Za-z0-9_-])access_token\$production\$[0-9a-z]{16}\$[0-9a-f]{32}(?![A-Za-z0-9_-])', -1, 3, 'access_token$production$'),
+    @('google-oauth-access-token', '(?<![A-Za-z0-9_])ya29\.[A-Za-z0-9_-]{20,1024}(?![A-Za-z0-9_-])', -1, 3, 'ya29.'),
+    @('mailjet-basic-auth', '(?i)(?:mailjet).{0,40}\b([A-Za-z0-9]{87}\=)', -1, 4, 'mailjet'),
+    @('mailjet-sms-token', '(?i)(?:mailjet).{0,40}\b([A-Za-z0-9]{32})\b', -1, 3.5, 'mailjet'),
+    @('mavenlink-token', '(?i)(?:mavenlink).{0,40}\b([0-9a-z]{64})\b', -1, 3, 'mavenlink'),
+    @('pushbullet-api-key', '(?i)(?:pushbullet).{0,40}\b([A-Za-z0-9_\.]{34})\b', -1, 3.5, 'pushbullet'),
+    @('scaleway-secret-key', '(?i)(?:scaleway).{0,40}\b([0-9a-z]{8}-[a-z0-9]{4}-[a-z0-9]{4}-[0-9a-z]{4}-[0-9a-z]{12})\b', -1, 3, 'scaleway'),
+    @('segment-api-key', '(?i)(?:segment).{0,40}\b([A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43})\b', -1, 4, 'segment'),
+    @('splunk-observability-token', '(?i)(?:splunk).{0,40}\b([a-z0-9A-Z]{22})\b', -1, 3.5, 'splunk'),
+    @('stytch-api-key', '(?i)(?:stytch).{0,40}\b([a-zA-Z0-9_-]{47}=)', -1, 4, 'stytch'),
+    @('stytch-api-token', '(?i)(?:stytch).{0,40}\b([a-z0-9-]{49})\b', -1, 3, 'stytch'),
+    @('trello-api-key', '(?i)(?:trello).{0,40}\b([a-zA-Z-0-9]{32})\b', -1, 3, 'trello'),
+    @('vercel-api-token', '(?i)(?:vercel).{0,40}\b([a-zA-Z0-9]{24})\b', -1, 3.5, 'vercel'),
+    @('vultr-api-key', '(?i)(?:vultr).{0,40} \b([A-Z0-9]{36})\b', -1, 3.5, 'vultr'),
+    @('webflow-api-token', '(?i)(?:webflow).{0,40}\b([a-zA-Z0-9]{64})\b', -1, 3, 'webflow'),
+    @('microsoft-teams-legacy-webhook', 'https://outlook\.office\.com/webhook/[A-Za-z0-9\-@]+/IncomingWebhook/[A-Za-z0-9\-]+/[A-Za-z0-9\-]+', -1, 0, 'outlook.office.com/webhook/')
+)
+$providers = foreach ($definition in $providerPatterns) {
+    $excluded = if ($definition.Count -gt 5) { $definition[5] } else { @() }
+    @{
+        Name = $definition[0]
+        Pattern = [regex]::new($definition[1], [Text.RegularExpressions.RegexOptions]::CultureInvariant,
+                               [TimeSpan]::FromSeconds(1))
+        Group = $definition[2]
+        Entropy = $definition[3]
+        Keywords = $definition[4].Split('|')
+        Excluded = @($excluded)
+    }
+}
+$passwordLabel = '(?:(?:(?:admin|app|anmelde|anwendungs|benutzer|database|datenbank|db|dienst|login|matomo|piwik|service|system|user|zugangs|verbindungs)[ _-]?)?(?:password|passwort|kennwort)|passwd|pwd|passphrase|geheimwort)'
+$usernameLabel = '(?:user(?:[ _-]?(?:name|id))?|login|account|benutzer(?:[ _-]?name)?|nutzer(?:[ _-]?name)?|anmeldename|benutzerkennung|kennung)'
+$passwordCellLabel = '\A(?i:' + $passwordLabel + ')[ \t]*:?\z'
+$usernameCellLabel = '\A(?i:' + $usernameLabel + ')[ \t]*:?\z'
+$nextLine = '[ \t]*\r?\n(?:[ \t]*\r?\n){0,3}[ \t]*'
+$pairedLogin = '(?im)^[ \t]*' + $usernameLabel + '[ \t]*:?' + $nextLine +
+               '[\p{L}\p{Nd}_.@\\+-]{1,128}' + $nextLine + $passwordLabel + '[ \t]*:?' +
+               $nextLine + '(?<value>[^\s<>]{1,256})[ \t]*\r?$'
+$assignment = (@'
+(?ix)\b
+(?:
+    __PASSWORD_LABEL__|api[ _-]?key|client[ _-]?secret|
+    (?:access|auth|api|refresh|personal[ _-]?access)[ _-]?token|secret[ _-]?key|
+    aws[ _-]?(?:secret[ _-]?access[ _-]?key|session[ _-]?token)|
+    (?:tls|mtls|gpg|pgp|keystore|truststore|key[ _-]?store|trust[ _-]?store|pkcs12|pfx)[ _-]?(?:passphrase|password|passwort|kennwort|psk)|
+    (?:jwt[ _-]?)?(?:signing|encryption|hmac|pre[ _-]?shared)[ _-]?(?:key|secret)|
+    (?:zertifikats|schl(?:\u00fc|ue)ssel)[ _-]?(?:passwort|kennwort|passphrase)|
+    (?:api|api[ _-]?zugangs|zugangs|zugriffs|authentifizierungs|dienstkonto)[ _-]?schl(?:\u00fc|ue)ssel|
+    geheimer[ _-]schl(?:\u00fc|ue)ssel|(?:client|anwendungs)[ _-]?geheimnis|
+    (?:zugangs|zugriffs|authentifizierungs|anmelde|aktualisierungs|sicherheits)[ _-]?token
+)
+["'\u201c\u201d\u00bb\u00ab]?
+(?:[ \t\u00a0]*[:=][ \t\u00a0]*(?:\r?\n[ \t\u00a0]*){0,3}|[ \u00a0]*\t[ \t\u00a0]*|[ \t\u00a0]+lautet[ \t\u00a0]+)
+(?:
+    "(?<value>[^"\r\n]+)"|'(?<value>[^'\r\n]+)'|
+    \u201e(?<value>[^\u201c\r\n]+)\u201c|
+    \u201c(?<value>[^\u201d\r\n]+)\u201d|
+    \u00bb(?<value>[^\u00ab\r\n]+)\u00ab|
+    \u00ab(?<value>[^\u00bb\r\n]+)\u00bb|
+    (?<value>[^\s<>"'\u201e\u201c\u201d\u00bb\u00ab]+)
+)
+'@).Replace('__PASSWORD_LABEL__', $passwordLabel)
+$placeholder = '\A(?i:\$\{.*\}|\$[a-z_]\w*|\{\{.*\}\}|<.*>|\*+|x{3,}|redacted|masked|example|changeme|your[-_].*|none|null|true|false|n/a|redigiert|maskiert|beispiel|platzhalter|siehe|nicht[ _-]gesetzt|hier[ _-]eintragen|dein[-_].*)\z'
+$markup = '<!\[CDATA\[(.*?)\]\]>|</?([\w:-]+)\b(?:[^>"'']|"[^"]*"|''[^'']*'')*>'
+
+function Get-PlainText([string]$Storage) {
+    $plain = [regex]::Replace($Storage, $markup, {
+        param($match)
+        if ($match.Groups[1].Success) { return $match.Groups[1].Value }
+        switch -Regex ($match.Groups[2].Value) {
+            '^(p|div|li|tr|br|pre|ac:plain-text-body|h[1-3])$' { return [string][char]10 }
+            '^(td|th)$' { return [string][char]9 }
+            default { return '' }
+        }
+    }, [Text.RegularExpressions.RegexOptions]::Singleline)
+    [Net.WebUtility]::HtmlDecode($plain)
+}
+
+function Get-TableSecrets([string]$Storage) {
+    foreach ($table in [regex]::Matches($Storage, '(?is)<table\b[^>]*>(.*?)</table\s*>')) {
+        $passwordColumns = @()
+        foreach ($row in [regex]::Matches($table.Groups[1].Value, '(?is)<tr\b[^>]*>(.*?)</tr\s*>')) {
+            $cells = @(
+                foreach ($cell in [regex]::Matches($row.Groups[1].Value, '(?is)<t[dh]\b[^>]*>(.*?)</t[dh]\s*>')) {
+                    (Get-PlainText $cell.Groups[1].Value).Trim()
+                }
+            )
+            $labels = @(
+                for ($column = 0; $column -lt $cells.Count; $column++) {
+                    if ($cells[$column] -match $passwordCellLabel) { $column }
+                }
+            )
+            $allHeaders = [regex]::Matches($row.Groups[1].Value, '(?i)<th\b').Count -eq $cells.Count
+            if ($labels.Count -and ($allHeaders -or ($cells -match $usernameCellLabel))) {
+                $passwordColumns = $labels
+                continue
+            }
+            $values = @($passwordColumns)
+            foreach ($column in $labels) { $values += $column + 1 }
+            foreach ($column in $values) {
+                if ($column -ge $cells.Count) { continue }
+                $secret = $cells[$column]
+                if ($secret -and $secret -notmatch $placeholder -and
+                    $secret -notmatch $passwordCellLabel -and $secret -notmatch $usernameCellLabel -and
+                    $secret -notmatch '[\r\n]') {
+                    [pscustomobject]@{ Rule = 'credential_assignment'; Secret = $secret }
+                }
+            }
+        }
+    }
+}
+
+function Get-ArmoredMaterial([string]$Text) {
+    foreach ($match in $armoredMaterial.Matches($Text)) {
+        $type = switch -Regex ($match.Groups['label'].Value) {
+            '^PGP PRIVATE KEY BLOCK$' { 'pgp_private_key'; break }
+            '^PGP PUBLIC KEY BLOCK$' { 'pgp_public_key'; break }
+            'PRIVATE KEY$' { 'private_key'; break }
+            'PUBLIC KEY$' { 'pem_public_key'; break }
+            'CERTIFICATE REQUEST$' { 'x509_csr'; break }
+            'CERTIFICATE$' { 'x509_certificate'; break }
+            '^PKCS7$' { 'pkcs7_bundle'; break }
+            '^PKCS12$' { 'pkcs12_bundle'; break }
+            '^OpenVPN ' { 'openvpn_tls_key'; break }
+        }
+        if ($type) { [pscustomobject]@{ Rule = $type; Secret = $match.Value } }
+    }
+}
+
+function Get-KeyMaterial([string]$Text) {
+    if ($Text.Contains('-----BEGIN ')) { Get-ArmoredMaterial $Text }
+    foreach ($match in [regex]::Matches($Text, $ssh2ArmoredPublic)) {
+        [pscustomobject]@{ Rule = 'ssh_public_key'; Secret = $match.Value }
+    }
+    foreach ($match in [regex]::Matches($Text, $sshPublic)) {
+        $algorithm = $match.Groups['algorithm'].Value
+        $encoded = $match.Groups['encoded'].Value
+        $padded = $encoded.PadRight($encoded.Length + ((4 - $encoded.Length % 4) % 4), '=')
+        try { $blob = [Convert]::FromBase64String($padded) }
+        catch [FormatException] { continue }
+        if ($blob.Length -le 4 + $algorithm.Length -or $blob[0] -or $blob[1] -or $blob[2] -or
+            $blob[3] -ne $algorithm.Length -or
+            [Text.Encoding]::ASCII.GetString($blob, 4, $algorithm.Length) -cne $algorithm) {
+            continue
+        }
+        $type = if ($algorithm.Contains('-cert-v01@')) { 'ssh_certificate' } else { 'ssh_public_key' }
+        [pscustomobject]@{ Rule = $type; Secret = $match.Value }
+    }
+    foreach ($match in [regex]::Matches($Text, $encodedTls)) {
+        try {
+            $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($match.Groups['encoded'].Value))
+        }
+        catch [FormatException] { continue }
+        Get-ArmoredMaterial $decoded
+    }
+    if ($Text.Contains('"kty"')) {
+        foreach ($match in [regex]::Matches($Text, $jwkObject)) {
+            try { $jwk = ConvertFrom-Json -InputObject $match.Value }
+            catch { continue }
+            $hasPrivateFields = $jwk.d -or ($jwk.kty -ceq 'RSA' -and
+                ($jwk.p -or $jwk.q -or $jwk.dp -or $jwk.dq -or $jwk.qi))
+            $type = if ($jwk.kty -ceq 'oct' -and $jwk.k -cmatch '\A[A-Za-z0-9_-]{16,}\z') {
+                'jwk_symmetric_key'
+            } elseif ($jwk.kty -cin 'RSA', 'EC', 'OKP' -and $hasPrivateFields) {
+                'jwk_private_key'
+            } elseif (($jwk.kty -ceq 'RSA' -and $jwk.n -cmatch '\A[A-Za-z0-9_-]{16,}\z' -and $jwk.e) -or
+                      ($jwk.kty -cin 'EC', 'OKP' -and $jwk.x -cmatch '\A[A-Za-z0-9_-]{16,}\z' -and $jwk.crv)) {
+                'jwk_public_key'
+            }
+            if ($type) { [pscustomobject]@{ Rule = $type; Secret = $match.Value } }
+        }
+    }
+}
+
+function Get-SecretMatches([string]$Text, [string]$Raw = '') {
+    Get-KeyMaterial $Text
+    foreach ($rule in $rules.Keys) {
+        $group = if ($rule -in 'bearer_token', 'credential_in_url', 'matomo_token_auth') { 1 } else { 0 }
+        foreach ($source in @($Text, $Raw)) {
+            foreach ($match in [regex]::Matches($source, $rules[$rule])) {
+                [pscustomobject]@{ Rule = $rule; Secret = $match.Groups[$group].Value }
+            }
+        }
+    }
+    foreach ($pattern in @($assignment, $pairedLogin)) {
+        foreach ($match in [regex]::Matches($Text, $pattern)) {
+            $secret = $match.Groups['value'].Value.Trim()
+            if ($secret -and $secret -notmatch $placeholder) {
+                [pscustomobject]@{ Rule = 'credential_assignment'; Secret = $secret }
+            }
+        }
+    }
+    foreach ($provider in $providers) {
+        foreach ($source in @($Text, $Raw)) {
+            if (-not $source) { continue }
+            $hasKeyword = $false
+            foreach ($keyword in $provider.Keywords) {
+                if ($source.IndexOf($keyword, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    $hasKeyword = $true
+                    break
+                }
+            }
+            if (-not $hasKeyword) { continue }
+            foreach ($match in $provider.Pattern.Matches($source)) {
+                $secret = $match.Value
+                if ($provider.Group -ge 0) {
+                    $secret = $match.Groups[$provider.Group].Value
+                } else {
+                    for ($group = 1; $group -lt $match.Groups.Count; $group++) {
+                        if ($match.Groups[$group].Length -gt 0) {
+                            $secret = $match.Groups[$group].Value
+                            break
+                        }
+                    }
+                }
+                if (-not $secret -or $secret -match $placeholder) { continue }
+                $isExcluded = $false
+                foreach ($excluded in $provider.Excluded) {
+                    if ($excluded -and $secret -cmatch $excluded) { $isExcluded = $true; break }
+                }
+                if ($isExcluded) { continue }
+                if ($provider.Entropy -gt 0) {
+                    $counts = [Collections.Generic.Dictionary[char,int]]::new()
+                    foreach ($character in $secret.ToCharArray()) {
+                        if ($counts.ContainsKey($character)) { $counts[$character]++ }
+                        else { $counts[$character] = 1 }
+                    }
+                    $entropy = 0.0
+                    foreach ($count in $counts.Values) {
+                        $frequency = $count / $secret.Length
+                        $entropy -= $frequency * [Math]::Log($frequency, 2)
+                    }
+                    if ($entropy -le $provider.Entropy) { continue }
+                }
+                [pscustomobject]@{ Rule = $provider.Name; Secret = $secret }
+            }
+        }
+    }
+}
+
+function Get-Snapshot($Content, $Revision) {
+    $raw = $Content.body.storage.value
+    if ($raw -isnot [string]) { throw 'Storage body unavailable.' }
+    $editor = $Revision.by
+    if (-not $editor) { $editor = $Content.version.by }
+    @{
+        Content = @(Get-SecretMatches (Get-PlainText $raw) ([Net.WebUtility]::HtmlDecode($raw))) +
+                  @(Get-TableSecrets $raw) +
+                  @(Get-SecretMatches ([string]$Content.title))
+        Message = @(Get-SecretMatches ([string]$Revision.message))
+        Editor = $editor
+    }
+}
+
+$users = @{}
+$activeUsers = @{}
+$lookupState = @{ Loaded = $false }
+function Get-Editor($User) {
+    $name = $User.username
+    $key = $User.userKey
+    $email = $User.email
+    if (-not $email) { $email = $User.emailAddress }
+    if ($key) { $identity = 'key=' + [uri]::EscapeDataString($key) }
+    elseif ($name) { $identity = 'username=' + [uri]::EscapeDataString($name) }
+    else { return @{ Name = $null; Email = $null } }
+    if ($email -and $name) { return @{ Name = $name; Email = $email } }
+    if (-not $users.ContainsKey($identity)) {
+        try {
+            $profile = Invoke-Confluence ($api + 'user?' + $identity)
+            if ($profile.username) { $name = $profile.username }
+            if (-not $email) { $email = $profile.email }
+            if (-not $email) { $email = $profile.emailAddress }
+        }
+        catch { }
+        if (-not $email) {
+            if (-not $lookupState.Loaded) {
+                $lookupState.Loaded = $true
+                try {
+                    Get-Results ($api + 'admin/users/list/active') | ForEach-Object {
+                        if ($_.userKey) { $activeUsers['key=' + [uri]::EscapeDataString($_.userKey)] = $_ }
+                        if ($_.username) { $activeUsers['username=' + [uri]::EscapeDataString($_.username)] = $_ }
+                    }
+                }
+                catch { }
+            }
+            $profile = $activeUsers[$identity]
+            if ($profile.username) { $name = $profile.username }
+            $email = $profile.email
+            if (-not $email) { $email = $profile.emailAddress }
+        }
+        if (-not $name) { $name = $key }
+        $users[$identity] = @{ Name = $name; Email = $email }
+    }
+    $users[$identity]
+}
+
+function Write-ScanError([string]$Label, $Record) {
+    $message = $Record.Exception.Message
+    if ($message -notmatch '^(HTTP [0-9]{3}|Confluence asked the crawler to back off\. Scan stopped\.|Request failed or returned invalid JSON\.|Pagination repeated\.|Expected a paginated results response\.|Unexpected pagination destination\.|Invalid content ID or version\.|Storage body unavailable\.|API returned a different version\.|Attachment download link unavailable\.|Unexpected attachment (destination|response)\.|Invalid crawl target\.|Page link did not resolve(?: uniquely)?\.|Current page space was not returned\.|API returned a different content ID\.|Page version listing is unavailable\.)$') {
+        $message = 'Unexpected API response or scanner error.'
+    }
+    [Console]::Error.WriteLine("$Label - $message")
+}
+
+function Get-AttachmentMaterial([byte[]]$Bytes) {
+    if (-not $Bytes.Length) { return }
+    $stream = [IO.MemoryStream]::new($Bytes)
+    $reader = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false, $true), $true)
+    try { $text = $reader.ReadToEnd() }
+    catch [Text.DecoderFallbackException] { $text = $null }
+    finally { $reader.Dispose() }
+    if ($text -and -not $text.Contains([string][char]0)) {
+        $textFindings = @(Get-SecretMatches $text)
+        if ($textFindings.Count) { $textFindings; return }
+        # Also recognize a certificate or bundle pasted into a file as plain base64.
+        if ($text -match '\A[\sA-Za-z0-9+/]+={0,2}\s*\z') {
+            try { $Bytes = [Convert]::FromBase64String($text) }
+            catch [FormatException] { return }
+        }
+    }
+    try {
+        $contentType = [Security.Cryptography.X509Certificates.X509Certificate2]::GetCertContentType($Bytes)
+    }
+    catch [Security.Cryptography.CryptographicException] { return }
+    $rule = switch ([string]$contentType) {
+        'Cert' { 'x509_certificate' }
+        'Pkcs7' { 'pkcs7_bundle' }
+        'Pkcs12' { 'pkcs12_bundle' }
+        'Pfx' { 'pkcs12_bundle' }
+    }
+    if ($rule) {
+        [pscustomobject]@{ Rule = $rule; Secret = [Convert]::ToBase64String($Bytes) }
+    }
+}
+
+function Get-AttachmentUrl([string]$Link, [long]$PageId) {
+    if (-not $Link) { throw 'Attachment download link unavailable.' }
+    if ($Link.StartsWith('/download/attachments/', [StringComparison]::Ordinal)) { $Link = $base + $Link }
+    $url = [uri]::new([uri]($base + '/'), $Link)
+    $path = [uri]::UnescapeDataString($url.AbsolutePath)
+    $prefix = [uri]::UnescapeDataString($Site.AbsolutePath.TrimEnd('/')) + "/download/attachments/$PageId/"
+    if ($url.GetLeftPart([UriPartial]::Authority) -ne $origin -or $url.UserInfo -or $url.Fragment -or
+        -not $path.StartsWith($prefix, [StringComparison]::Ordinal) -or
+        $path.Substring($prefix.Length) -notmatch '\A[^/\\\x00-\x1f]+\z') {
+        throw 'Unexpected attachment destination.'
+    }
+    $url
+}
+
+function Get-AttachmentFindings([long]$PageId) {
+    Get-Results ($api + "content/$PageId/child/attachment") '&expand=version' | ForEach-Object {
+        $attachment = $_
+        if ($attachment.title -notmatch '\.(?:cert|cer|crt|pem|der|pfx|p12|p7b|p7c|pkcs7|pkcs12|key|pub|asc|pgp|gpg|csr)$' -and
+            $attachment.extensions.mediaType -notmatch '\Aapplication/(?:x-pem-file|pkix-cert|x-x509-ca-cert|(?:x-)?pkcs12|pkcs7-mime)\z') {
+            return
+        }
+        try {
+            $attachmentKey = if ($attachment.id) {
+                "$PageId/$($attachment.id)/$($attachment.version.number)"
+            } else { "$PageId/$($attachment._links.download)" }
+            if (-not $seenAttachments.Add($attachmentKey)) { return }
+            $url = Get-AttachmentUrl $attachment._links.download $PageId
+            if ([long]$attachment.extensions.fileSize -gt $MaxAttachmentBytes) {
+                throw 'Attachment exceeds the download size limit.'
+            }
+            $material = @(Get-AttachmentMaterial (Invoke-Confluence $url -AsAttachment))
+            $stats.Attachments++
+            if (-not $material.Count) { return }
+            $editor = Get-Editor $attachment.version.by
+            $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($entry in $material) {
+                if (-not $seen.Add($entry.Rule + '/' + $entry.Secret)) { continue }
+                [pscustomobject][ordered]@{
+                    secret = if ($RedactSecrets) { '[REDACTED]' } else { $entry.Secret }
+                    rule = $entry.Rule
+                    url = $url.AbsoluteUri
+                    responsible_user = $editor.Name
+                    email = $editor.Email
+                }
+            }
+        }
+        catch {
+            $message = $_.Exception.Message
+            if ($message -in 'Attachment exceeds the download size limit.', 'Attachment download link unavailable.',
+                'Unexpected attachment destination.', 'Unexpected attachment response.', 'HTTP 401', 'HTTP 403', 'HTTP 404') {
+                $stats.SkippedAttachments++
+                if ($message -ne 'Attachment exceeds the download size limit.') {
+                    Write-ScanError "Skipped attachment on content $PageId" $_
+                }
+            } else {
+                $stats.Errors++
+                Write-ScanError "Attachment on content $PageId" $_
+            }
+        }
+    }
+}
+
+function Get-PageWebUri($Content, [long]$PageId) {
+    $fallback = [uri]"$base/pages/viewpage.action?pageId=$PageId"
+    $location = [string]$Content._links.webui
+    if (-not $location) { return $fallback }
+    $context = $Site.AbsolutePath.TrimEnd('/')
+    if ($context -and $location.StartsWith('/') -and -not $location.StartsWith('//') -and
+        -not $location.StartsWith($context + '/', [StringComparison]::Ordinal)) {
+        $location = $base + $location
+    }
+    $webUri = $null
+    if ([uri]::TryCreate([uri]($base + '/'), $location, [ref]$webUri) -and
+        $webUri.GetLeftPart([UriPartial]::Authority) -eq $origin -and -not $webUri.UserInfo) {
+        return $webUri
+    }
+    $fallback
+}
+
+function Add-PageLinks($Content, [string]$DefaultSpace, [uri]$PageUri, $Discovered) {
+    $space = if ($Content.space.key) { [string]$Content.space.key } else { $DefaultSpace }
+    foreach ($target in @(Get-LinkedTargets ([string]$Content.body.storage.value) $space $PageUri)) {
+        [void]$Discovered.Add($target)
+    }
+}
+
+function Get-PageFindings($Current, [long]$PageId, $Discovered) {
+    $latest = Get-PositiveNumber $Current.version.number
+    $snapshots = @{}
+    $startingErrors = $stats.Errors
+    $pageUri = Get-PageWebUri $Current $PageId
+    Add-PageLinks $Current ([string]$Current.space.key) $pageUri $Discovered
+    try { $snapshots[$latest] = Get-Snapshot $Current $Current.version }
+    catch { $stats.Errors++; Write-ScanError "Content $PageId version $latest" $_ }
+    if ($latest -gt 1) {
+        try {
+            [Console]::Error.WriteLine("HISTORY: listing revisions for page $PageId")
+            foreach ($revision in @(Get-Revisions $PageId)) {
+                $version = Get-PositiveNumber $revision.number
+                if ($version -ge $latest -or $snapshots.ContainsKey($version)) { continue }
+                try {
+                    [Console]::Error.WriteLine("HISTORY: reading page $PageId revision $version")
+                    $historical = Invoke-Confluence (Get-HistoricalUrl $PageId $version)
+                    if ((Get-PositiveNumber $historical.version.number) -ne $version) {
+                        throw 'API returned a different version.'
+                    }
+                    $historicalUri = if ($historical._links.webui) { Get-PageWebUri $historical $PageId } else { $pageUri }
+                    Add-PageLinks $historical ([string]$Current.space.key) $historicalUri $Discovered
+                    $snapshots[$version] = Get-Snapshot $historical $revision
+                }
+                catch { $stats.Errors++; Write-ScanError "Content $PageId version $version" $_ }
+            }
+        }
+        catch { $stats.Errors++; Write-ScanError "Content $PageId history" $_ }
+    }
+    if ($stats.Errors -gt $startingErrors) { return }
+    [Console]::Error.WriteLine("SCAN: reporting findings from $($snapshots.Count) revisions on page $PageId")
+    $stats.Revisions += $snapshots.Count
+    foreach ($version in ($snapshots.Keys | Sort-Object)) {
+        $previous = $snapshots[($version - 1)]
+        $inherited = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($entry in $previous.Content) { [void]$inherited.Add($entry.Secret) }
+        $snapshot = $snapshots[$version]
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $messages = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($entry in $snapshot.Message) { [void]$messages.Add($entry.Rule + '/' + $entry.Secret) }
+        foreach ($entry in ($snapshot.Message + $snapshot.Content)) {
+            $entryKey = $entry.Rule + '/' + $entry.Secret
+            $isMessage = $messages.Contains($entryKey)
+            if (-not $isMessage -and $inherited.Contains($entry.Secret)) { continue }
+            if (-not $seen.Add($entryKey)) { continue }
+            $editor = if ($isMessage -or $version -eq 1 -or $null -ne $previous) {
+                Get-Editor $snapshot.Editor
+            } else { @{ Name = $null; Email = $null } }
+            $url = if ($version -eq $latest) {
+                $pageUri.AbsoluteUri
+            } else { Get-HistoricalUrl $PageId $version }
+            [pscustomobject][ordered]@{
+                secret = if ($RedactSecrets) { '[REDACTED]' } else { $entry.Secret }
+                rule = $entry.Rule
+                url = $url
+                responsible_user = $editor.Name
+                email = $editor.Email
+            }
+        }
+    }
+}
+
+function Get-NamedCrawlTarget([string]$Space, [string]$Title, [string]$Day) {
+    if ($Space -notmatch '\A[~A-Za-z0-9_.@-]{1,255}\z' -or $Title.Length -gt 1024) { return }
+    $path = '/display/' + [uri]::EscapeDataString($Space)
+    if ($Day) {
+        $date = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact($Day.Replace('/', '-'), 'yyyy-MM-dd',
+                [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::None, [ref]$date) -or -not $Title) { return }
+        $path += '/' + $date.ToString('yyyy/MM/dd', [Globalization.CultureInfo]::InvariantCulture)
+    }
+    if ($Title) { $path += '/' + [uri]::EscapeDataString($Title) }
+    'url:' + $base + $path
+}
+
+function Get-CrawlTarget([string]$Link, [uri]$RelativeTo) {
+    $Link = $Link.Trim().TrimEnd([char]92).TrimEnd()
+    if ($Link -match '\A\s*\[[^\]]+\]\((?<target>https?://[^)\s]+)\)\s*\z') {
+        $Link = $Matches['target'].Replace('\&', '&')
+    }
+    $Link = [Net.WebUtility]::HtmlDecode($Link.Trim().Trim([char[]]@('"', "'", '<', '>')))
+    if (-not $Link -or $Link.StartsWith('#') -or $Link -match '[\x00-\x1f\\]') { return }
+    if ($Link.StartsWith($Site.Host + '/', [StringComparison]::OrdinalIgnoreCase)) { $Link = 'https://' + $Link }
+    if (-not $RelativeTo) { $RelativeTo = [uri]($base + '/') }
+    [uri]$url = $null
+    if (-not [uri]::TryCreate($RelativeTo, $Link, [ref]$url) -or $url.UserInfo -or
+        $url.Scheme -notin 'http', 'https' -or
+        $url.IdnHost.TrimEnd('.') -ine $Site.IdnHost.TrimEnd('.') -or
+        ($url.Port -ne $Site.Port -and -not ($url.IsDefaultPort -and $Site.IsDefaultPort))) { return }
+
+    # Links identify pages only. REST requests always use the configured origin.
+    $context = $Site.AbsolutePath.TrimEnd('/')
+    $path = $url.AbsolutePath
+    if ($context -and $path.StartsWith($context + '/', [StringComparison]::OrdinalIgnoreCase)) {
+        $path = $path.Substring($context.Length)
+    } elseif ($path -match '\A/wiki/(?=(?:(?:display|spaces|pages|x|rest)/|dosearchsite\.action$))') {
+        $path = $path.Substring(5)
+    }
+
+    if ($path -ieq '/dosearchsite.action') {
+        $parameters = [regex]::Matches($url.Query, '(?i)[?&]queryString=([^&]+)')
+        if ($parameters.Count -eq 1) {
+            $term = [Net.WebUtility]::UrlDecode($parameters[0].Groups[1].Value).Trim()
+            if ($term -and $term.Length -le 1024 -and $term -notmatch '[\x00-\x1f]') {
+                'search:' + [uri]::EscapeDataString($term)
+            }
+        }
+        return
+    }
+
+    $idText = ''
+    if ($path -match '\A/(?:pages/(?:viewpage|releaseview|viewinfo|viewpreviousversions|viewpageattachments|viewrecentblogposts)\.action|plugins/viewsource/viewpagesrc\.action)\z') {
+        $parameters = [regex]::Matches($url.Query, '(?i)[?&]pageId=([0-9]+)(?=&|$)')
+        if ($parameters.Count -eq 1) { $idText = $parameters[0].Groups[1].Value }
+    } elseif ($path -match '\A/(?:spaces/[^/]+/(?:pages|blogposts)/|rest/api/content/)([0-9]+)(?:/|\z)') {
+        $idText = $Matches[1]
+    } elseif ($path -cmatch '\A/x/([A-Za-z0-9_-]{1,11})/?\z') {
+        # Data Center tiny links encode little-endian IDs, '-' for '/' and '_' for '+'.
+        $encoded = $Matches[1].Replace('-', '/').Replace('_', '+')
+        if ($encoded.Length % 4 -eq 1) { $encoded += 'A' }
+        $encoded = $encoded.PadRight($encoded.Length + ((4 - $encoded.Length % 4) % 4), '=')
+        try { $bytes = [Convert]::FromBase64String($encoded) }
+        catch [FormatException] { return }
+        if ($bytes.Length -gt 8) { return }
+        $id = 0L
+        for ($index = 0; $index -lt $bytes.Length; $index++) {
+            $id = $id -bor ([long]$bytes[$index] -shl (8 * $index))
+        }
+        if ($id -gt 0) { 'id:' + $id }
+        return
+    } elseif ($path -match '\A/display/([^/]+)/([0-9]{4}/[0-9]{2}/[0-9]{2})/([^/]+)/?\z') {
+        $space = [uri]::UnescapeDataString($Matches[1].Replace('+', ' '))
+        $title = [uri]::UnescapeDataString($Matches[3].Replace('+', ' '))
+        Get-NamedCrawlTarget $space $title $Matches[2]
+        return
+    } elseif ($path -match '\A/display/([^/]+)/([^/]+)/?\z') {
+        $space = [uri]::UnescapeDataString($Matches[1].Replace('+', ' '))
+        $title = [uri]::UnescapeDataString($Matches[2].Replace('+', ' '))
+        Get-NamedCrawlTarget $space $title
+        return
+    } elseif ($path -match '\A/(?:display/([^/]+)|spaces/([^/]+)(?:/overview)?)/?\z') {
+        $spacePart = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+        Get-NamedCrawlTarget ([uri]::UnescapeDataString($spacePart.Replace('+', ' ')))
+        return
+    }
+
+    $id = 0L
+    if ([long]::TryParse($idText, [ref]$id) -and $id -gt 0) { 'id:' + $id }
+}
+
+function Get-LinkedTargets([string]$Storage, [string]$SpaceKey, [uri]$PageUri) {
+    $unique = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $pattern = '(?is)<!--.*?-->|<!\[CDATA\[.*?\]\]>|<(?<tag>a|ri:url|ri:page|ri:blog-post|ri:space)\b(?<attributes>(?:[^<>''"]|''[^'']*''|"[^"]*")*)>'
+    foreach ($tag in [regex]::Matches($Storage, $pattern, [Text.RegularExpressions.RegexOptions]::None, [TimeSpan]::FromSeconds(2))) {
+        if (-not $tag.Groups['tag'].Success) { continue }
+        $attributes = @{}
+        foreach ($attribute in [regex]::Matches($tag.Groups['attributes'].Value, '(?<name>[\w:-]+)\s*=\s*(?:"(?<value>[^"]*)"|''(?<value>[^'']*)'')')) {
+            $attributes[$attribute.Groups['name'].Value] = [Net.WebUtility]::HtmlDecode($attribute.Groups['value'].Value)
+        }
+        $target = switch ($tag.Groups['tag'].Value) {
+            'a' { Get-CrawlTarget $attributes.href $PageUri }
+            'ri:url' { Get-CrawlTarget $attributes['ri:value'] $PageUri }
+            'ri:space' { Get-NamedCrawlTarget $attributes['ri:space-key'] }
+            default {
+                $space = if ($attributes['ri:space-key']) { $attributes['ri:space-key'] } else { $SpaceKey }
+                $title = $attributes['ri:content-title']
+                if ($title -and ($tag.Groups['tag'].Value -eq 'ri:page' -or $attributes['ri:posting-day'])) {
+                    Get-NamedCrawlTarget $space $title $attributes['ri:posting-day']
+                }
+            }
+        }
+        if ($target -and $unique.Add($target)) { $target }
+    }
+
+    # Confluence also stores pasted URLs as visible text without an anchor.
+    foreach ($link in [regex]::Matches((Get-PlainText $Storage), '(?i)\bhttps?://[^\s<>"''\[\]]+')) {
+        $target = Get-CrawlTarget ($link.Value.TrimEnd([char[]]'.;,!?)}')) $PageUri
+        if ($target -and $unique.Add($target)) { $target }
+    }
+}
+
+function Resolve-CrawlTarget([string]$Target) {
+    if ($Target -cmatch '\Aid:([0-9]+)\z') { return Get-PositiveNumber $Matches[1] }
+    if (-not $Target.StartsWith('url:', [StringComparison]::Ordinal)) { throw 'Invalid crawl target.' }
+    $link = $Target.Substring(4)
+    if ((Get-CrawlTarget $link) -cne $Target) { throw 'Invalid crawl target.' }
+    $prefix = $base + '/display/'
+    $parts = $link.Substring($prefix.Length).Split('/')
+    if ($parts.Length -eq 1) {
+        $space = Invoke-Confluence ($api + 'space/' + $parts[0] + '?expand=homepage')
+        if (-not $space.homepage.id) { throw 'Page link did not resolve.' }
+        return Get-PositiveNumber $space.homepage.id
+    }
+
+    $query = '&type=page&spaceKey=' + $parts[0] + '&title=' + $parts[1]
+    if ($parts.Length -eq 5) {
+        $query = '&type=blogpost&spaceKey=' + $parts[0] + '&title=' + $parts[4] +
+                 '&postingDay=' + ($parts[1..3] -join '-')
+    }
+    $ids = @(Get-Results ($api + 'content') $query | ForEach-Object { Get-PositiveNumber $_.id } | Select-Object -Unique)
+    if ($ids.Count -ne 1) { throw 'Page link did not resolve uniquely.' }
+    $ids[0]
+}
+
+function Get-CrawlJournalBoundary($Stream) {
+    # The LF terminates a committed record. An interrupted write can leave a partial record.
+    $end = $Stream.Length
+    $buffer = [byte[]]::new(4096)
+    while ($end -gt 0) {
+        $size = [int][Math]::Min($buffer.Length, $end)
+        $start = $end - $size
+        $Stream.Position = $start
+        $read = 0
+        while ($read -lt $size) {
+            $count = $Stream.Read($buffer, $read, $size - $read)
+            if (-not $count) { throw 'Crawl state changed while being read.' }
+            $read += $count
+        }
+        for ($i = $size - 1; $i -ge 0; $i--) {
+            if ($buffer[$i] -eq 10) { return ($start + $i + 1) }
+        }
+        $end = $start
+    }
+    return 0L
+}
+
+function Update-CrawlQueue($State, [string]$Done, [string[]]$Jobs) {
+    if ($Done) {
+        if (-not $State.Pending.ContainsKey($Done)) { throw 'Crawl state completion has no matching job.' }
+        $node = $State.Pending[$Done]
+        if ($node.List) { $State.Ready.Remove($node) }
+        [void]$State.Pending.Remove($Done)
+        [void]$State.Completed.Add($Done)
+    }
+    foreach ($job in $Jobs) {
+        if ($job -and -not $State.Pending.ContainsKey($job) -and -not $State.Completed.Contains($job)) {
+            $State.Pending.Add($job, $State.Ready.AddLast($job))
+        }
+    }
+}
+
+function Prioritize-CrawlJob($State, [string]$Key) {
+    if (-not $Key) { return }
+    $node = $State.Pending[$Key]
+    if ($node -and $node.List) {
+        $State.Ready.Remove($node)
+        $State.Ready.AddFirst($node)
+    }
+}
+
+function Save-CrawlRecord($State, $Record) {
+    try {
+        $bytes = $State.Encoding.GetBytes((ConvertTo-Json -InputObject $Record -Depth 5 -Compress) + [char]10)
+        $State.Journal.Position = $State.Journal.Length
+        $State.Journal.Write($bytes, 0, $bytes.Length)
+        $State.Journal.Flush($true)
+    }
+    catch {
+        # The checkpoint might already be on disk. Only replay may decide how much CSV to retain.
+        $State.StorageFailed = $true
+        throw
+    }
+}
+
+function Open-CrawlState([string]$JournalPath, [string]$CsvPath, [Collections.IDictionary]$Config) {
+    $JournalPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($JournalPath)
+    $CsvPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CsvPath)
+    if ($JournalPath -eq $CsvPath) { throw 'Crawl state and CSV paths must be different.' }
+    $delimiter = [char]$Config['Delimiter']
+    if ($delimiter -in [char]0, [char]10, [char]13, [char]34) { throw 'Unsupported CSV delimiter.' }
+    $encoding = [Text.UTF8Encoding]::new($true, $true)
+    $header = '"secret","rule","url","responsible_user","email"'.Replace(',', [string]$delimiter)
+    $headerBytes = [byte[]]($encoding.GetPreamble() + $encoding.GetBytes($header + [char]13 + [char]10))
+
+    $settings = [ordered]@{ CsvPath = $CsvPath }
+    $keys = [string[]]@($Config.Keys)
+    [Array]::Sort($keys, [StringComparer]::Ordinal)
+    foreach ($key in $keys) {
+        if ($key -ne 'CsvPath') { $settings[$key] = $Config[$key] }
+    }
+    $signature = ConvertTo-Json -InputObject $settings -Depth 4 -Compress
+    $initialRecord = [ordered]@{ Schema = 1; Config = $signature }
+    $state = @{
+        Encoding = $encoding; Delimiter = $delimiter; CommittedCsvLength = [long]$headerBytes.Length
+        CsvHeaderLength = [long]$headerBytes.Length; SkippedAttachments = 0L; Unavailable = 0L
+        Pending = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        Completed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        Ready = [Collections.Generic.LinkedList[string]]::new()
+        StorageFailed = $false
+    }
+
+    try {
+        # Keep the journal exclusive. The CSV remains readable while the scan runs.
+        $state.Journal = [IO.File]::Open($JournalPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $boundary = Get-CrawlJournalBoundary $state.Journal
+        $state.Journal.Position = 0
+        if ($boundary -gt 0) {
+            # Validate the file before trimming a torn record.
+            $headerReader = [IO.StreamReader]::new($state.Journal, [Text.Encoding]::UTF8, $false, 8192, $true)
+            try { $first = ConvertFrom-Json -InputObject $headerReader.ReadLine() -ErrorAction Stop }
+            catch { throw 'Crawl state header is invalid. The file was left intact.' }
+            finally { $headerReader.Dispose() }
+            if ($first.Schema -ne 1 -or $first.Config -cne $signature) {
+                throw 'Crawl state belongs to a different configuration. Choose a new state file and CSV.'
+            }
+        } elseif ($state.Journal.Length -gt 0) {
+            $expected = $encoding.GetBytes((ConvertTo-Json -InputObject $initialRecord -Depth 5 -Compress) + [char]10)
+            if ($state.Journal.Length -ge $expected.Length) {
+                throw 'Crawl state header is invalid. The file was left intact.'
+            }
+            for ($offset = 0; $offset -lt $state.Journal.Length; $offset++) {
+                if ($state.Journal.ReadByte() -ne $expected[$offset]) {
+                    throw 'Crawl state header is invalid. The file was left intact.'
+                }
+            }
+        }
+        if ($boundary -lt $state.Journal.Length) {
+            $state.Journal.SetLength($boundary)
+            $state.Journal.Flush($true)
+        }
+        if ($boundary -gt 0) {
+            $state.Journal.Position = 0
+            $reader = [IO.StreamReader]::new($state.Journal, $encoding, $false, 8192, $true)
+            try {
+                [void]$reader.ReadLine()
+                while ($null -ne ($line = $reader.ReadLine())) {
+                    $record = ConvertFrom-Json -InputObject $line
+                    $offset = 0L
+                    if (-not $record -or -not [long]::TryParse([string]$record.CsvLength, [ref]$offset) -or
+                        $offset -lt $state.CommittedCsvLength) {
+                        throw 'Crawl state contains an invalid CSV checkpoint.'
+                    }
+                    Update-CrawlQueue $state $record.Done $record.Jobs
+                    Prioritize-CrawlJob $state $record.Priority
+                    if ($record.RetryLater) {
+                        $node = $state.Pending[[string]$record.RetryLater]
+                        if (-not $node -or -not $node.List) { throw 'Crawl state retry has no matching job.' }
+                        $state.Ready.Remove($node)
+                        $state.Ready.AddLast($node)
+                    }
+                    $state.CommittedCsvLength = $offset
+                    $state.SkippedAttachments += [long]$record.SkippedAttachments
+                    $state.Unavailable += [long]$record.Unavailable
+                }
+            }
+            finally { $reader.Dispose() }
+        }
+
+        $state.Csv = [IO.File]::Open($CsvPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+        if ($boundary -eq 0) {
+            if ($state.Csv.Length) { throw 'A CSV already exists without matching crawl state. Choose a new output file.' }
+            # Save the configuration before creating the CSV header so an interrupted setup is recoverable.
+            Save-CrawlRecord $state $initialRecord
+        }
+        if ($state.Csv.Length -lt $state.CommittedCsvLength -and $state.CommittedCsvLength -gt $headerBytes.Length) {
+            throw 'CSV is missing committed findings. Restore the matching CSV before resuming.'
+        }
+        $prefixLength = [Math]::Min($state.Csv.Length, $headerBytes.Length)
+        for ($i = 0; $i -lt $prefixLength; $i++) {
+            if ($state.Csv.ReadByte() -ne $headerBytes[$i]) { throw 'CSV header does not match crawl state.' }
+        }
+        if ($prefixLength -lt $headerBytes.Length) {
+            $state.Csv.Write($headerBytes, [int]$prefixLength, $headerBytes.Length - [int]$prefixLength)
+            $state.Csv.Flush($true)
+        }
+        Reset-CrawlJobOutput $state
+        $state
+    }
+    catch {
+        Close-CrawlState $state
+        throw
+    }
+}
+
+function Close-CrawlState($State) {
+    try { if ($State.Csv) { $State.Csv.Dispose() } }
+    finally { if ($State.Journal) { $State.Journal.Dispose() } }
+}
+
+function Get-NextCrawlJob($State) {
+    if ($State.Ready.First) {
+        $job = $State.Ready.First.Value
+        $State.Ready.RemoveFirst()
+        return $job
+    }
+}
+
+function Select-NewCrawlJobs($State, [string[]]$Jobs) {
+    $unique = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($job in $Jobs) {
+        if ($job -and -not $State.Pending.ContainsKey($job) -and -not $State.Completed.Contains($job) -and $unique.Add($job)) {
+            $job
+        }
+    }
+}
+
+function Add-CrawlJobs($State, [string[]]$Jobs) {
+    $new = @(Select-NewCrawlJobs $State $Jobs)
+    if ($new.Count) {
+        Save-CrawlRecord $State @{ CsvLength = $State.CommittedCsvLength; Jobs = $new }
+        Update-CrawlQueue $State '' $new
+    }
+}
+
+function Defer-CrawlJob($State, [string]$Key, [string[]]$Jobs) {
+    Reset-CrawlJobOutput $State
+    $new = @(Select-NewCrawlJobs $State $Jobs)
+    Save-CrawlRecord $State @{ CsvLength = $State.CommittedCsvLength; RetryLater = $Key; Jobs = $new }
+    Update-CrawlQueue $State '' $new
+    # Replay puts the failed item after the independent work. Leave it dequeued in this run.
+}
+
+function Commit-CrawlJob($State, [string]$Key, [string[]]$NewKeys, [int]$SkippedAttachments, [int]$Unavailable, [string]$Priority) {
+    if (-not $State.Pending.ContainsKey($Key)) { throw 'Cannot complete an unknown crawl job.' }
+    $new = @(Select-NewCrawlJobs $State $NewKeys)
+    try {
+        $State.Csv.Flush($true)
+        Save-CrawlRecord $State @{
+            CsvLength = $State.Csv.Length; Done = $Key; Jobs = $new
+            SkippedAttachments = $SkippedAttachments; Unavailable = $Unavailable; Priority = $Priority
+        }
+        $State.CommittedCsvLength = $State.Csv.Length
+        $State.SkippedAttachments += $SkippedAttachments
+        $State.Unavailable += $Unavailable
+        Update-CrawlQueue $State $Key $new
+        Prioritize-CrawlJob $State $Priority
+    }
+    catch {
+        $State.StorageFailed = $true
+        throw
+    }
+}
+
+function Reset-CrawlJobOutput($State) {
+    if ($State.StorageFailed) { throw 'Crawl storage failed. Reopen the crawl to recover.' }
+    try {
+        if ($State.Csv.Length -gt $State.CommittedCsvLength) {
+            $State.Csv.SetLength($State.CommittedCsvLength)
+            $State.Csv.Flush($true)
+        }
+        $State.Csv.Position = $State.CommittedCsvLength
+    }
+    catch {
+        $State.StorageFailed = $true
+        throw
+    }
+}
+
+function Write-CrawlFinding($State, $Row) {
+    $csvRow = [ordered]@{}
+    foreach ($name in 'secret', 'rule', 'url', 'responsible_user', 'email') {
+        $value = $Row.$name
+        if ($value -match '\A(?:[\t\r\n]|\s*[=+\-@\uff1d\uff0b\uff0d\uff20])') { $value = "'" + $value }
+        $csvRow[$name] = $value
+    }
+    try {
+        $lines = @([pscustomobject]$csvRow | ConvertTo-Csv -NoTypeInformation -Delimiter $State.Delimiter)
+        $bytes = $State.Encoding.GetBytes($lines[1] + [char]13 + [char]10)
+        $State.Csv.Write($bytes, 0, $bytes.Length)
+        $State.Csv.Flush($true)
+    }
+    catch {
+        $State.StorageFailed = $true
+        throw
+    }
+    $announcement = [ordered]@{
+        rule = $Row.rule; url = $Row.url; responsible_user = $Row.responsible_user; email = $Row.email
+    }
+    Write-Host ('FINDING ' + (ConvertTo-Json -InputObject $announcement -Depth 3 -Compress)) -ForegroundColor Red
+}
+
+function Import-CrawlSeeds($State, [string]$SeedPath, $SeedUpdate) {
+    $file = [IO.FileInfo]::new($SeedPath)
+    if (-not $file.Exists) { throw 'The seed file is missing.' }
+    $stamp = "$($file.LastWriteTimeUtc.Ticks):$($file.Length)"
+    if ($stamp -ceq $SeedUpdate.Stamp) { return }
+    $seedUpdate.Invalid = 0
+        $lineNumber = 0L
+        $accepted = 0L
+        $seedBatch = [Collections.Generic.List[string]]::new()
+        foreach ($line in [IO.File]::ReadLines($seedPath, [Text.Encoding]::UTF8)) {
+            $lineNumber++
+            $line = $line.Trim()
+            if (-not $line -or $line.StartsWith('#')) { continue }
+            $seed = Get-CrawlTarget $line
+            if ($seed) {
+                $accepted++
+                $seedBatch.Add($seed)
+                if ($seedBatch.Count -ge 250) {
+                    Add-CrawlJobs $state $seedBatch.ToArray()
+                    $seedBatch.Clear()
+                }
+            } else {
+                $seedUpdate.Invalid++
+                [Console]::Error.WriteLine("Skipped seed line $lineNumber (expected a recognized Confluence page URL or search URL on the configured hostname and port).")
+            }
+        }
+        Add-CrawlJobs $state $seedBatch.ToArray()
+    $SeedUpdate.Stamp = $stamp
+    $SeedUpdate.Accepted = $accepted
+    [Console]::Error.WriteLine("SEEDS: loaded $accepted usable entries.")
+}
+
+function Invoke-CrawlJob([string]$JobKey, $State, $Discovered, $JobResult) {
+    if ($JobKey.StartsWith('search:', [StringComparison]::Ordinal)) {
+        $term = [uri]::UnescapeDataString($JobKey.Substring(7))
+        $escaped = $term.Replace('\', '\\').Replace('"', '\"')
+        $cql = 'type in (page, blogpost) AND text ~ "' + $escaped + '"'
+        [Console]::Error.WriteLine('CRAWL: looking up Confluence search results')
+        Get-Results ($api + 'content/search') ('&cql=' + [uri]::EscapeDataString($cql)) | ForEach-Object {
+            [void]$Discovered.Add('id:' + (Get-PositiveNumber $_.id))
+        }
+        return
+    }
+
+    if ($JobKey.StartsWith('list:', [StringComparison]::Ordinal)) {
+        $endpoint = [uri]($api + 'content')
+        $listUri = [uri]$JobKey.Substring(5)
+        $batch = Get-ResultsPage $listUri $endpoint.AbsolutePath
+        foreach ($content in $batch.Items) {
+            [void]$Discovered.Add('id:' + (Get-PositiveNumber $content.id))
+        }
+        if ($batch.Next) {
+            $nextJob = 'list:' + $batch.Next.AbsoluteUri
+            if ($nextJob -ceq $JobKey -or $State.Completed.Contains($nextJob)) { throw 'Pagination repeated.' }
+            [void]$Discovered.Add($nextJob)
+        }
+        return
+    }
+
+    if ($JobKey.StartsWith('url:', [StringComparison]::Ordinal)) {
+        [Console]::Error.WriteLine("CRAWL: resolving a page link")
+        try {
+            $JobResult.Priority = 'id:' + (Resolve-CrawlTarget $JobKey)
+            [void]$Discovered.Add($JobResult.Priority)
+        }
+        catch {
+            if ($_.Exception.Message -notin 'HTTP 403', 'HTTP 404',
+                'Page link did not resolve.', 'Page link did not resolve uniquely.') { throw }
+            $stats.Unavailable++
+            Write-ScanError 'Skipped a page link' $_
+        }
+        return
+    }
+
+    $pageId = Resolve-CrawlTarget $JobKey
+    $JobResult.Label = "Content $pageId"
+    [Console]::Error.WriteLine("CRAWL: loading page $pageId")
+    try {
+        $current = Invoke-Confluence ($api + ('content/{0}?status=current&expand=body.storage,version,space' -f $pageId))
+    }
+    catch {
+        if ($_.Exception.Message -notin 'HTTP 403', 'HTTP 404') { throw }
+        $stats.Unavailable++
+        Write-ScanError "Skipped content $pageId" $_
+        return
+    }
+    if ((Get-PositiveNumber $current.id) -ne $pageId) { throw 'API returned a different content ID.' }
+    if ($current.type -and $current.type -notin 'page', 'blogpost') { return }
+    if ($SpaceKey) {
+        if (-not $current.space.key) { throw 'Current page space was not returned.' }
+        if ($current.space.key -ine $SpaceKey) { return }
+    }
+    $startingErrors = $stats.Errors
+    Get-PageFindings $current $pageId $Discovered | ForEach-Object {
+        Write-CrawlFinding $State $_
+        $JobResult.Rows++
+    }
+    if ($stats.Errors -eq $startingErrors -and -not $pacing.Halted) {
+        [Console]::Error.WriteLine("ATTACHMENTS: checking certificate and key files on page $pageId")
+        Get-AttachmentFindings $pageId | ForEach-Object {
+            Write-CrawlFinding $State $_
+            $JobResult.Rows++
+        }
+    }
+    $JobResult.Scanned = $true
+}
+
+if ($SelfTest) {
+    $german = 'API-Schl' + [char]0x00FC + 'ssel: synthetic-test-value'
+    $certificate = "-----BEGIN CERTIFICATE-----$([char]10)Zml4dHVyZQ==$([char]10)-----END CERTIFICATE-----"
+    $fixture = @(
+        Get-SecretMatches $german
+        Get-SecretMatches $certificate
+    )
+    $csvRows = @($fixture | ConvertTo-Csv -NoTypeInformation | ConvertFrom-Csv)
+    if ($csvRows.Count -ne 2 -or $csvRows[0].Secret -cne 'synthetic-test-value' -or
+        $csvRows[1].Rule -cne 'x509_certificate' -or $csvRows[1].Secret -cne $certificate) {
+        throw 'Self-test failed: detection or CSV round trip.'
+    }
+    $legacyHeaders = [Net.WebHeaderCollection]::new()
+    $legacyHeaders['Retry-After'] = '3'
+    if ((Get-RetryDelay @{ Headers = $legacyHeaders }) -ne 3) {
+        throw 'Self-test failed: Windows HTTP retry header.'
+    }
+    $testDir = Join-Path ([IO.Path]::GetTempPath()) ('cf-crawl-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($testDir)
+    $offline = $null
+    try {
+        $journal = Join-Path $testDir 'state.jsonl'
+        $report = Join-Path $testDir 'findings.csv'
+        $config = @{ Delimiter = ',' }
+        $offline = Open-CrawlState $journal $report $config
+        Add-CrawlJobs $offline @('id:1', 'id:1')
+        $job = Get-NextCrawlJob $offline
+        if ($job -cne 'id:1') { throw 'Self-test failed: seed queue.' }
+        Commit-CrawlJob $offline $job @('id:2') 0 0
+        $offline.Csv.WriteByte(65)
+        Close-CrawlState $offline
+        $offline = $null
+        [IO.File]::AppendAllText($journal, '{"torn":')
+        $offline = Open-CrawlState $journal $report $config
+        if (-not $offline.Completed.Contains('id:1') -or (Get-NextCrawlJob $offline) -cne 'id:2' -or
+            $offline.Csv.Length -ne $offline.CsvHeaderLength) {
+            throw 'Self-test failed: durable resume or CSV rollback.'
+        }
+    }
+    finally {
+        if ($offline) { Close-CrawlState $offline }
+        [IO.Directory]::Delete($testDir, $true)
+    }
+    Write-Output "Self-test passed on PowerShell $($PSVersionTable.PSVersion)."
+    exit 0
+}
+
+if (-not $Site) {
+    if (-not $ConfluenceHost -or $ConfluenceHost -eq 'https://confluence.example.internal') {
+        throw 'Set $ConfluenceHost at the top of this script or pass -Site.'
+    }
+    $Site = if ($ConfluenceHost -match '^[a-zA-Z][a-zA-Z0-9+.-]*://') { [uri]$ConfluenceHost } else { [uri]("https://" + $ConfluenceHost) }
+}
+if (-not $OutputPath) {
+    $filename = if ($PageUrl) { 'findings-page-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.csv' }
+                else { 'findings.csv' }
+    $OutputPath = Join-Path $PSScriptRoot $filename
+}
+if (-not $Site.IsAbsoluteUri -or
+    ($Site.Scheme -ne 'https' -and -not ($Site.Scheme -eq 'http' -and $Site.IsLoopback)) -or
+    $Site.UserInfo -or $Site.Query -or $Site.Fragment) {
+    throw 'Use an HTTPS Confluence base URL. HTTP is accepted only for loopback testing.'
+}
+$base = $Site.AbsoluteUri.TrimEnd('/')
+$api = "$base/rest/api/"
+$origin = $Site.GetLeftPart([UriPartial]::Authority)
+$token = $ConfluenceToken
+if (-not $token) { $token = $env:CONFLUENCE_API_TOKEN }
+if (-not $token) {
+    $secure = Read-Host 'Confluence personal access token' -AsSecureString
+    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try { $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
+}
+if (-not $token) { throw 'Confluence personal access token is empty.' }
+$headers = @{ Authorization = "Bearer $token"; Accept = 'application/json' }
+Remove-Variable token
+
+try {
+    $me = Invoke-Confluence ($api + 'user/current')
+    if ($me.type -eq 'anonymous' -or -not ($me.username -or $me.userKey)) {
+        [Console]::Error.WriteLine('Confluence did not return an authenticated user.')
+        exit 2
+    }
+}
+catch { Write-ScanError 'Confluence sign-in failed' $_; exit 2 }
+
+$account = if ($me.username) { $me.username } else { $me.userKey }
+[Console]::Error.WriteLine('Scanning as ' + (ConvertTo-Json -InputObject $account -Compress))
+if ($PageUrl) {
+    if ($SeedFile -or $StatePath) { throw '-PageUrl uses a fresh report and cannot be combined with -SeedFile or -StatePath.' }
+    $StatePath = $OutputPath + '.state.jsonl'
+    if ((Test-Path -LiteralPath $OutputPath) -or (Test-Path -LiteralPath $StatePath)) {
+        throw 'Single-page scan requires a new output file. Omit -OutputPath to generate a fresh name.'
+    }
+} elseif (-not $SeedFile) {
+    $SeedFile = $SeedUrlsFile
+}
+if (-not $StatePath) { $StatePath = $OutputPath + '.state.jsonl' }
+$stats = @{ Errors = 0; Revisions = 0; Attachments = 0; SkippedAttachments = 0; Unavailable = 0 }
+$seenAttachments = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$state = $null
+$rowsWritten = 0L
+$pagesScanned = 0L
+$seedUpdate = @{ Stamp = $null; Accepted = 0; Invalid = 0 }
+try {
+    if ($SeedFile) {
+        $seedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SeedFile)
+        $journalFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StatePath)
+        $csvFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+        if ($seedPath -eq $journalFile -or $seedPath -eq $csvFile) {
+            throw 'The seed file must be separate from the crawl state and CSV.'
+        }
+    }
+    $identity = if ($me.userKey) { $me.userKey } else { $me.username }
+    $state = Open-CrawlState $StatePath $OutputPath ([ordered]@{
+        Site = $base
+        Account = $identity
+        SpaceKey = $SpaceKey
+        Delimiter = [string]$Delimiter
+        RedactSecrets = [bool]$RedactSecrets
+        MaxAttachmentBytes = $MaxAttachmentBytes
+    })
+    if ($PageUrl) {
+        $target = Get-CrawlTarget $PageUrl
+        if (-not $target -or $target.StartsWith('search:')) { throw 'Single-page scan requires a recognized Confluence page URL.' }
+        $pageId = Resolve-CrawlTarget $target
+        Add-CrawlJobs $state @("id:$pageId")
+        [Console]::Error.WriteLine("Single-page scan: content $pageId. CSV: $OutputPath")
+    } elseif ($SeedFile) {
+        Import-CrawlSeeds $state $seedPath $seedUpdate
+        if (-not $seedUpdate.Accepted -and -not ($state.Pending.Count + $state.Completed.Count)) {
+            throw 'The seed file contains no usable Confluence page or search URLs.'
+        }
+    } elseif (-not ($state.Pending.Count + $state.Completed.Count)) {
+        $jobs = @(
+            foreach ($kind in 'page', 'blogpost') {
+                $query = "?limit=25&type=$kind&status=current"
+                if ($SpaceKey) { $query += '&spaceKey=' + [uri]::EscapeDataString($SpaceKey) }
+                'list:' + $api + 'content' + $query
+            }
+        )
+        Add-CrawlJobs $state $jobs
+    }
+    [Console]::Error.WriteLine("Crawl state: $($state.Completed.Count) completed work items, $($state.Pending.Count) pending.")
+    while (-not $pacing.Halted) {
+        $jobKey = Get-NextCrawlJob $state
+        if (-not $jobKey) { break }
+        $discovered = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $jobResult = @{ Label = 'Crawl work item'; Rows = 0L; Scanned = $false }
+        $startingErrors = $stats.Errors
+        $startingSkipped = $stats.SkippedAttachments
+        $startingUnavailable = $stats.Unavailable
+        try {
+            Invoke-CrawlJob $jobKey $state $discovered $jobResult
+        }
+        catch {
+            if ($state.StorageFailed) { throw }
+            $stats.Errors++
+            Write-ScanError $jobResult.Label $_
+        }
+        if ($PageUrl) { $discovered.Clear() }
+        if ($stats.Errors -gt $startingErrors -or $pacing.Halted) {
+            Defer-CrawlJob $state $jobKey @($discovered)
+            [Console]::Error.WriteLine("$($jobResult.Label) remains pending for the next run.")
+        } else {
+            Commit-CrawlJob $state $jobKey @($discovered) ($stats.SkippedAttachments - $startingSkipped) ($stats.Unavailable - $startingUnavailable) $jobResult.Priority
+            $rowsWritten += $jobResult.Rows
+            if ($jobResult.Scanned) { $pagesScanned++ }
+        }
+    }
+    $remaining = $state.Pending.Count
+    $skippedAttachments = $state.SkippedAttachments
+    $unavailable = $state.Unavailable
+    $hasFindings = $state.CommittedCsvLength -gt $state.CsvHeaderLength
+}
+catch {
+    # Give an actionable local error without printing API responses, credentials or seed URLs.
+    $message = $_.Exception.Message
+    if ($message -match '^(Crawl state |CSV |A CSV already|Unsupported CSV delimiter|The seed file |Cannot complete|Single-page scan)') {
+        [Console]::Error.WriteLine($message)
+    } else {
+        [Console]::Error.WriteLine('Could not read the seed file or write the crawl state/CSV. Check paths, permissions, free disk space, and whether a second crawl is running.')
+    }
+    exit 2
+}
+finally {
+    if ($state) { Close-CrawlState $state }
+}
+[Console]::Error.WriteLine("This run committed $pagesScanned pages/posts and $rowsWritten findings. Checked $($stats.Revisions) revisions and $($stats.Attachments) certificate/key attachments.")
+[Console]::Error.WriteLine("Pending work items: $remaining. Unreadable or missing targets: $unavailable. Errors this run: $($stats.Errors).")
+if ($skippedAttachments) {
+    [Console]::Error.WriteLine("Skipped $skippedAttachments certificate/key attachments because of size, access, or download restrictions.")
+}
+if ($remaining -or $pacing.Halted -or $stats.Errors -or $skippedAttachments -or $seedUpdate.Invalid) { exit 2 }
+if ($hasFindings) { exit 1 }
+exit 0
+
+<#
+MIT License
+
+Copyright (c) 2019 Zachary Rice
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+#>

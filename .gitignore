@@ -1,0 +1,5 @@
+*.csv
+*.state.jsonl
+seeds.txt
+seeds.local.txt
+*.local.ps1
