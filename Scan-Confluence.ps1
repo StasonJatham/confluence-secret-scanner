@@ -554,9 +554,10 @@ $providerPatterns = @(
     @('yandex-api-key', '(?i)[\w.-]{0,50}?(?:yandex)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(AQVN[A-Za-z0-9_\-]{35,38})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'yandex'),
     @('yandex-aws-access-token', '(?i)[\w.-]{0,50}?(?:yandex)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}(YC[a-zA-Z0-9_\-]{38})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'yandex'),
     @('zendesk-secret-key', '(?i)[\w.-]{0,50}?(?:zendesk)(?:[ \t\w.-]{0,20})[\s''"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60''"\s=]{0,5}([a-z0-9]{40})(?:[\x60''"\s;]|\\[nr]|$)', -1, 0, 'zendesk'),
-    # Adapted from Mazen Ahmed and contributors, Secrets Patterns DB (CC BY 4.0).
+    # The following 18 rules are adapted from Secrets Patterns DB by Mazin Ahmed and contributors.
+    # These adaptations are licensed under CC BY-SA 4.0, following the pinned upstream LICENSE.md.
     # https://github.com/mazen160/secrets-patterns-db/tree/24984df1a3f78475132ed183cebce4452b601161
-    # https://creativecommons.org/licenses/by/4.0/
+    # https://creativecommons.org/licenses/by-sa/4.0/
     # Adaptations include .NET syntax, match boundaries, case handling, and entropy thresholds.
     @('aws-appsync-api-key', '(?<![A-Za-z0-9_-])da2-[a-z0-9]{26}(?![A-Za-z0-9_-])', -1, 3, 'da2-'),
     @('aws-mws-token', '(?<![A-Za-z0-9_-])amzn\.mws\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9_-])', -1, 3, 'amzn.mws.'),

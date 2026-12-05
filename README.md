@@ -1,56 +1,80 @@
 # Confluence Secret Scanner
 
-A read-only, standalone PowerShell scanner for Confluence Data Center. It scans page and blog post content, saved revisions, and current certificate and key attachments. It uses selected Gitleaks and Secrets Patterns DB rules plus custom checks for English and German credential labels, including `Password`, `Passwort`, `Kennwort`, and `API-Schlüssel`.
+A read-only PowerShell scanner for Confluence Data Center. It finds potential secret exposures in pages, blog posts, saved revisions, and current certificate and key attachments. It runs in Windows PowerShell 5.1 with built-in commands and writes a CSV you can open in the offline dashboard.
 
 ## Quick start
 
-1. Save `Scan-Confluence.ps1` in a private working directory on a machine that can reach your Confluence server.
-2. In **LOCAL SETTINGS**, set `$ConfluenceHost` to your HTTPS base URL, including any context path, and enter a Confluence personal access token in `$ConfluenceToken`. You can also leave the token blank and enter it at the prompt.
-3. For a seeded crawl, set `$SeedUrlsFile` to a text file with one URL per line. See [the seed example](examples/seeds.example.txt). With an empty seed setting and a new report, the scanner starts with the content your account can list.
-4. Run from Windows PowerShell 5.1 or later. No additional modules or executables are needed.
+1. Save [Scan-Confluence.ps1](Scan-Confluence.ps1) in a private working directory on a machine that can reach your Confluence server.
+2. In **LOCAL SETTINGS**, set `$ConfluenceHost` to your HTTPS base URL, including any context path such as `/wiki`.
+3. Create a Confluence personal access token. Leave `$ConfluenceToken` blank to enter it at the prompt, or supply it through `CONFLUENCE_API_TOKEN`. The scanner uses the account permissions associated with the token.
+4. To start from specific pages, set `$SeedUrlsFile` to a text file with one URL per line. With no seeds on a fresh crawl, the scanner starts with content your account can list. [Example seed file](examples/seeds.example.txt)
 
 ```powershell
 .\Scan-Confluence.ps1
 ```
 
-The scanner uses the token's Confluence permissions. It follows recognized same-origin page links. Each request is paced, and retries honor `Retry-After`.
+The crawler follows recognized same-origin page links, paces requests with jitter, and honors `Retry-After` during retries.
 
-## Scan one page
+## Scan a single page
 
 ```powershell
 .\Scan-Confluence.ps1 -PageUrl 'https://wiki.example.com/pages/viewpage.action?pageId=12345'
 ```
 
-This scans that page, its history, and its certificate and key attachments without following links. It writes a new timestamped CSV unless you specify a new report path with `-OutputPath`.
+This checks the specified page, its history, and its eligible attachments. The crawl stops at that page. It writes a new timestamped CSV by default. To choose a destination, pass an unused path to `-OutputPath`.
 
 ## Findings and resume
 
-Findings appear in red in an interactive console. The CSV contains `secret`, `rule`, `url`, `responsible_user`, and `email`. Secret values are included by default. Use `-RedactSecrets` with a new report to mask them. Treat CSVs, seed lists, configured scripts, and state journals as sensitive.
+| Output | Contents |
+| --- | --- |
+| Console | Live progress and red findings in an interactive console |
+| `findings.csv` | `secret`, `rule`, `url`, `responsible_user`, and `email` |
+| `findings.csv.state.jsonl` | Crawl checkpoints, including full page and revision URLs for completed pages |
 
-A regular crawl writes `findings.csv` and `findings.csv.state.jsonl`. Keep the two files together. Restart with the same settings to resume without rescanning completed pages. Add new seed URLs before restarting. Use a new report and state for a fresh scan. Newly completed pages record their full page URL and historical revision URLs in the journal.
+Keep the CSV and state journal together. Restart with the same settings to resume from the saved checkpoint. The scanner reads seed files at startup, so add new URLs before restarting. Choose new output and state paths for a fresh crawl.
 
-Exit codes are `0` for no findings, `1` for findings, and `2` for an incomplete scan or error. Unavailable targets and skipped attachments are reported in the console summary.
+The CSV includes matched values by default. Use `-RedactSecrets` with a new report to mask them. Treat CSVs, state journals, seed lists, and scripts containing tokens as sensitive.
 
-For local diagnostics, run `.\Scan-Confluence.ps1 -DetailedLog`. This creates a timestamped `crawl-*.log.jsonl` beside the CSV. Use `-DetailedLog -LogPath .\debug.jsonl` to choose a new file. The log records request timing and retries, page and revision IDs, checkpoint outcomes, and run totals. A crawl ID correlates runs against the same journal. The CSV and journal remain the sources for finding values and URLs. If the optional log cannot be written, the scanner warns and continues.
+Exit codes are `0` for no findings, `1` for findings, and `2` for an incomplete scan or error. See the console summary for unavailable targets and skipped attachments.
 
-## Offline report
+### Optional diagnostics
 
-Open [report.html](report.html) in a browser and choose your findings CSV. The report stays local and provides search, filters, and charts. Choose English or Deutsch in the header. Secret values are shown by default. Turn off Show secrets to hide the column. For a management copy, use your browser’s Print or Save as PDF. The print layout includes the charts and current results page. Turn off Show secrets before printing if you want to omit the secret column.
+```powershell
+.\Scan-Confluence.ps1 -DetailedLog
+.\Scan-Confluence.ps1 -DetailedLog -LogPath .\debug.jsonl
+```
 
-![Offline report with synthetic findings showing credential charts, filters, and the results table](examples/report-screenshot.png)
+Detailed logging is off by default. When enabled without a path, it writes a timestamped `crawl-*.log.jsonl` beside the CSV. The local log records request timing and retries, page and revision IDs, checkpoint outcomes, and run totals. A crawl ID links runs that share a journal. If the optional log cannot be written, the scanner warns and continues.
 
-## Coverage and verification
+## Offline dashboard
 
-Rules identify potential exposures for review. Unlabeled passwords can be missed, and examples can trigger findings. Historical attribution depends on the available revisions and account metadata. Attachment scanning checks the current version of selected certificate and key files, with a 2 MiB default size limit.
+Open the dashboard in your browser and select the findings CSV. Use search, filters, and charts to review the findings. Choose **English** or **Deutsch** in the header. **Show secrets** toggles the secret column, which is visible by default. [Open report.html](report.html)
 
-Run the offline smoke test without a token:
+Use your browser’s **Print** or **Save as PDF** to export the charts and current results page. Turn off **Show secrets** first to omit the secret column.
+
+![Offline dashboard with synthetic findings, credential charts, filters, and a results table](examples/report-screenshot.png)
+
+## Detection coverage
+
+- **Credentials and tokens** include provider-specific API keys, connection-string passwords, Basic Auth, `curl -u`, and `.netrc` entries.
+- **English and German labels** include `Password`, `Passwort`, `Kennwort`, and `API-Schlüssel`.
+- **Certificates and keys** include common inline blocks and current versions of selected attachments such as `.cert`, `.crt`, and `.pem`. The default attachment size limit is 2 MiB.
+
+Findings are candidates for review. Unlabeled passwords can be missed, and examples can trigger matches. Historical attribution depends on the revisions and account metadata available through Confluence.
+
+Run the offline smoke test without a token. Before a full crawl, try a small seed list on your instance.
 
 ```powershell
 powershell.exe -NoProfile -File .\Scan-Confluence.ps1 -SelfTest
 ```
 
-The script passed static compatibility checks for Windows PowerShell 5.1. Mock API tests ran on PowerShell 7.4 and covered page history, seeded crawling, CSV output, attachments, and restart recovery. Test against a small set of pages on your own instance before starting a full crawl.
+## Licenses and credits
 
-## Attribution
+Original project material is available under the [MIT License](LICENSE). Thanks to the maintainers and contributors of the rule collections used here.
 
-Selected rules are adapted from [Gitleaks v8.30.1](https://github.com/gitleaks/gitleaks/tree/v8.30.1) and [Secrets Patterns DB](https://github.com/mazen160/secrets-patterns-db). The Gitleaks license is included in [LICENSE.gitleaks](LICENSE.gitleaks). The script includes the Secrets Patterns DB attribution and license link.
+| Source | Bundled material and terms |
+| --- | --- |
+| [Gitleaks v8.30.1](https://github.com/gitleaks/gitleaks/tree/v8.30.1) | Selected rules adapted for PowerShell. Copyright © 2019 Zachary Rice. The MIT notice is included in the script and in [LICENSE.gitleaks](LICENSE.gitleaks). |
+| [Secrets Patterns DB by Mazin Ahmed and contributors](https://github.com/mazen160/secrets-patterns-db/blob/24984df1a3f78475132ed183cebce4452b601161/db/rules-stable.yml) | 18 adapted rules with changes to .NET regex syntax, match boundaries, case handling, and entropy thresholds. These adaptations are distributed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). |
+
+At the pinned Secrets Patterns DB revision, the README says CC BY 4.0 and identifies TruffleHog data separately as AGPL. The upstream license file says CC BY-SA 4.0. This project follows the ShareAlike terms for the marked adaptations from the stable rules database. [Upstream README](https://github.com/mazen160/secrets-patterns-db/blob/24984df1a3f78475132ed183cebce4452b601161/README.md) · [Upstream license file](https://github.com/mazen160/secrets-patterns-db/blob/24984df1a3f78475132ed183cebce4452b601161/LICENSE.md)
