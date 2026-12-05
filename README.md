@@ -31,6 +31,8 @@ A regular crawl writes `findings.csv` and `findings.csv.state.jsonl`. Keep the t
 
 Exit codes are `0` for no findings, `1` for findings, and `2` for an incomplete scan or error. Unavailable targets and skipped attachments are reported in the console summary.
 
+For local diagnostics, run `.\Scan-Confluence.ps1 -DetailedLog`. This creates a timestamped `crawl-*.log.jsonl` beside the CSV. Use `-DetailedLog -LogPath .\debug.jsonl` to choose a new file. The log records request timing and retries, page and revision IDs, checkpoint outcomes, and run totals. A crawl ID correlates runs against the same journal. The CSV and journal remain the sources for finding values and URLs. If the optional log cannot be written, the scanner warns and continues.
+
 ## Offline report
 
 Open [report.html](report.html) in a browser and choose your findings CSV. The report stays local and provides search, filters, and charts. Choose English or Deutsch in the header. Secret values are shown by default. Turn off Show secrets to hide the column. For a management copy, use your browser’s Print or Save as PDF. The print layout includes the charts and current results page. Turn off Show secrets before printing if you want to omit the secret column.

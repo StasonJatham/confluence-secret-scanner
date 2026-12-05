@@ -10,6 +10,8 @@ param(
     [string]$PageUrl,
     [string]$StatePath,
     [string]$OutputPath,
+    [switch]$DetailedLog,
+    [string]$LogPath,
     [char]$Delimiter = ',',
     [ValidateRange(1, 60000)][int]$RequestIntervalMs = 500,
     [ValidateRange(0, 10000)][int]$RequestJitterMs = 250,
@@ -27,6 +29,118 @@ $SeedUrlsFile = ''                                    # Optional: full path to y
 $ErrorActionPreference = 'Stop'
 $pacing = @{ Started = $false; Halted = $false }
 $historyRoute = @{ Experimental = $false }
+$detail = @{ Writer = $null; Context = @{}; CrawlId = $null }
+
+function Close-DetailedLog {
+    if (-not $detail.Writer) { return }
+    $writer = $detail.Writer
+    $detail.Writer = $null
+    try { $writer.Dispose() }
+    catch { [Console]::Error.WriteLine('Warning: could not close the detailed log cleanly.') }
+}
+
+function Write-CrawlEvent([string]$Name, [string]$Severity, [string]$Body, [hashtable]$Fields = @{}) {
+    if (-not $detail.Writer) { return }
+    try {
+        $attributes = @{ 'crawl.run_id' = $detail.RunId }
+        if ($detail.CrawlId) { $attributes['crawl.id'] = $detail.CrawlId }
+        foreach ($key in $detail.Context.Keys) { $attributes[$key] = $detail.Context[$key] }
+        foreach ($key in $Fields.Keys) { $attributes[$key] = $Fields[$key] }
+        $level = @{ DEBUG = 5; INFO = 9; WARN = 13; ERROR = 17 }
+        $entry = [ordered]@{
+            schemaVersion = 1
+            timestamp = [DateTime]::UtcNow.ToString('o')
+            severityText = $Severity
+            severityNumber = $level[$Severity]
+            eventName = $Name
+            body = $Body
+            resource = @{
+                'service.name' = 'confluence-secret-scanner'
+                'process.runtime.name' = 'PowerShell'
+                'process.runtime.version' = [string]$PSVersionTable.PSVersion
+            }
+            attributes = $attributes
+        }
+        $detail.Writer.WriteLine((ConvertTo-Json -InputObject $entry -Depth 5 -Compress))
+    }
+    catch {
+        [Console]::Error.WriteLine('Warning: detailed logging stopped after a write failure. Crawl checkpointing is still active.')
+        Close-DetailedLog
+    }
+}
+
+function Start-DetailedLog {
+    if (-not $DetailedLog) { return }
+    $stream = $null
+    try {
+        $paths = $ExecutionContext.SessionState.Path
+        $detail.RunId = [guid]::NewGuid().ToString('N')
+        $path = if ($LogPath) { $paths.GetUnresolvedProviderPathFromPSPath($LogPath) }
+                else {
+                    $directory = [IO.Path]::GetDirectoryName($paths.GetUnresolvedProviderPathFromPSPath($OutputPath))
+                    $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
+                    Join-Path $directory ("crawl-$stamp-" + $detail.RunId.Substring(0, 8) + '.log.jsonl')
+                }
+        foreach ($reserved in @($OutputPath, $StatePath, $SeedFile, $PSCommandPath)) {
+            if ($reserved -and $path -eq $paths.GetUnresolvedProviderPathFromPSPath($reserved)) {
+                throw 'The detailed log path must be separate from the report, state, seeds, and script.'
+            }
+        }
+        # A fresh file prevents appending telemetry to an unrelated file.
+        $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+        $detail.Writer = [IO.StreamWriter]::new($stream, [Text.UTF8Encoding]::new($false))
+        $detail.Writer.NewLine = [string][char]10
+        $detail.Writer.AutoFlush = $true
+        $detail.Timer = [Diagnostics.Stopwatch]::StartNew()
+        [Console]::Error.WriteLine("Detailed log: $path")
+    }
+    catch {
+        if ($detail.Writer) { Close-DetailedLog }
+        elseif ($stream) {
+            try { $stream.Dispose() }
+            catch { [Console]::Error.WriteLine('Warning: could not close the detailed log file handle.') }
+        }
+        [Console]::Error.WriteLine('Warning: detailed log could not be opened. Choose an unused path in a writable directory. Continuing without it.')
+    }
+}
+
+function Write-CrawlStateOpened($State) {
+    if (-not $detail.Writer) { return }
+    try {
+        # Correlate runs against the same journal without writing its path to telemetry.
+        $created = [IO.File]::GetCreationTimeUtc($State.Journal.Name).Ticks
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try {
+            $identity = "$base|$($State.Journal.Name)|$created"
+            $detail.CrawlId = [BitConverter]::ToString(
+                $hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($identity))).Replace('-', '').ToLowerInvariant()
+        }
+        finally { $hash.Dispose() }
+    }
+    catch { [Console]::Error.WriteLine('Warning: detailed logging could not generate a stable crawl ID.') }
+    Write-CrawlEvent 'confluence.state.opened' 'INFO' 'Crawl checkpoint opened.' @{
+        'crawl.pending_count' = $State.Pending.Count
+        'crawl.completed_count' = $State.Completed.Count
+    }
+}
+
+function Get-RequestLogOperation([uri]$Url, [bool]$Attachment) {
+    if ($Attachment) { return 'attachment.download' }
+    switch -Regex ($Url.AbsolutePath) {
+        '/user/current/?$' { 'auth'; break }
+        '/admin/users/list/active/?$' { 'editor.admin_lookup'; break }
+        '/user/?$' { 'editor.lookup'; break }
+        '/content/\d+/child/attachment/?$' { 'attachment.list'; break }
+        '/content/\d+/version/?$' { 'revision.list'; break }
+        '/content/search/?$' { 'content.search'; break }
+        '/space/[^/]+/?$' { 'space.lookup'; break }
+        '/content/\d+/?$' {
+            if ($Url.Query -match '(?:^\?|&)status=historical(?:&|$)') { 'revision.read' } else { 'page.read' }
+            break
+        }
+        default { 'content.list' }
+    }
+}
 
 function Get-RetryDelay($Response) {
     $values = $null
@@ -80,6 +194,7 @@ function Read-AttachmentBytes([uri]$Url) {
 }
 
 function Invoke-Confluence([uri]$Url, [switch]$AsAttachment) {
+    $operation = if ($detail.Writer) { Get-RequestLogOperation $Url ([bool]$AsAttachment) }
     for ($attempt = 0; $attempt -lt 4; $attempt++) {
         if ($pacing.Halted) { throw 'Confluence asked the crawler to back off. Scan stopped.' }
         if ($pacing.Started) {
@@ -87,38 +202,84 @@ function Invoke-Confluence([uri]$Url, [switch]$AsAttachment) {
             Start-Sleep -Milliseconds ($RequestIntervalMs + $jitter)
         }
         $pacing.Started = $true
+        $requestFields = $null
+        if ($detail.Writer) {
+            $requestTimer = [Diagnostics.Stopwatch]::StartNew()
+            $requestFields = @{
+                'http.request.method' = 'GET'
+                'crawl.request.operation' = $operation
+                'crawl.request.attempt' = $attempt + 1
+            }
+        }
         try {
-            if ($AsAttachment) { return ,(Read-AttachmentBytes $Url) }
-            $response = Invoke-WebRequest -Uri $Url -Headers $headers -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30
-            if ([int]$response.StatusCode -ne 200) { throw "HTTP $($response.StatusCode)" }
-            $reader = [IO.StreamReader]::new($response.RawContentStream, [Text.Encoding]::UTF8, $true)
-            try { return ConvertFrom-Json -InputObject ($reader.ReadToEnd()) }
-            finally { $reader.Dispose() }
+            if ($AsAttachment) {
+                $result = Read-AttachmentBytes $Url
+            } else {
+                $response = Invoke-WebRequest -Uri $Url -Headers $headers -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30
+                if ([int]$response.StatusCode -ne 200) { throw "HTTP $($response.StatusCode)" }
+                $reader = [IO.StreamReader]::new($response.RawContentStream, [Text.Encoding]::UTF8, $true)
+                try { $result = ConvertFrom-Json -InputObject ($reader.ReadToEnd()) }
+                finally { $reader.Dispose() }
+            }
+            if ($requestFields) {
+                $requestFields['http.response.status_code'] = 200
+                $requestFields['crawl.duration_ms'] = $requestTimer.ElapsedMilliseconds
+                Write-CrawlEvent 'confluence.request.completed' 'DEBUG' 'Confluence request completed.' $requestFields
+            }
+            if ($AsAttachment) { return ,$result }
+            return $result
         }
         catch {
             if ($_.Exception.Message -in 'Attachment exceeds the download size limit.', 'Unexpected attachment response.') {
+                if ($requestFields) {
+                    $requestFields['crawl.duration_ms'] = $requestTimer.ElapsedMilliseconds
+                    Write-CrawlEvent 'confluence.request.rejected' 'WARN' $_.Exception.Message $requestFields
+                }
                 throw
             }
             $exception = $_.Exception
             while ($exception -and -not $exception.Response) { $exception = $exception.InnerException }
             $errorResponse = $exception.Response
             $status = [int]$errorResponse.StatusCode
+            if (-not $status -and $_.Exception.Message -match '^HTTP ([1-5][0-9]{2})$') { $status = [int]$Matches[1] }
             $retryDelay = if ($status -in 429, 500, 502, 503, 504) { Get-RetryDelay $errorResponse } else { 0 }
             if ($errorResponse -is [IDisposable]) { $errorResponse.Dispose() }
+            if ($requestFields) {
+                $requestFields['crawl.duration_ms'] = $requestTimer.ElapsedMilliseconds
+                $requestFields['error.type'] = if ($status) { [string]$status } else { $_.Exception.GetType().FullName }
+                if ($status) { $requestFields['http.response.status_code'] = $status }
+                if ($retryDelay) { $requestFields['crawl.retry_after_seconds'] = $retryDelay }
+            }
             if ($status -in 429, 500, 502, 503, 504) {
                 $delay = [Math]::Max([Math]::Pow(2, $attempt), $retryDelay)
                 if ($delay -gt 300 -or ($attempt -eq 3 -and $status -in 429, 503)) {
                     $pacing.Halted = $true
+                    if ($requestFields) {
+                        Write-CrawlEvent 'confluence.request.halted' 'WARN' 'Confluence backoff halted the scan.' $requestFields
+                    }
                     throw 'Confluence asked the crawler to back off. Scan stopped.'
                 }
                 if ($attempt -lt 3) {
+                    if ($requestFields) {
+                        $requestFields['crawl.backoff_seconds'] = $delay
+                        Write-CrawlEvent 'confluence.request.retry' 'WARN' 'Retrying a Confluence request.' $requestFields
+                    }
                     Start-Sleep -Seconds ([int]$delay)
                     continue
                 }
             }
             if (($status -eq 0 -or $status -eq 408) -and $attempt -lt 2) {
-                Start-Sleep -Seconds ([int][Math]::Pow(2, $attempt))
+                $delay = [int][Math]::Pow(2, $attempt)
+                if ($requestFields) {
+                    $requestFields['crawl.backoff_seconds'] = $delay
+                    Write-CrawlEvent 'confluence.request.retry' 'WARN' 'Retrying a Confluence request.' $requestFields
+                }
+                Start-Sleep -Seconds $delay
                 continue
+            }
+            if ($requestFields) {
+                $level = if ($status -in 403, 404, 405) { 'DEBUG' } else { 'WARN' }
+                Write-CrawlEvent 'confluence.request.failed' $level 'Confluence request failed.' $requestFields
             }
             if ($status -eq 401 -and -not $AsAttachment) { $pacing.Halted = $true }
             if ($status) { throw "HTTP $status" }
@@ -795,6 +956,9 @@ function Get-Editor($User) {
         if (-not $name) { $name = $key }
         if (-not $email) {
             [Console]::Error.WriteLine('Warning: Confluence returned no email for a finding editor. The email field will be blank.')
+            Write-CrawlEvent 'confluence.editor.email_unavailable' 'WARN' 'Finding retained without an editor email.' @{
+                'crawl.disposition' = 'finding_kept'
+            }
         }
         $users[$identity] = @{ Name = $name; Email = $email }
     }
@@ -804,17 +968,29 @@ function Get-Editor($User) {
 function Write-ScanError([string]$Label, $Record) {
     $message = $Record.Exception.Message
     $exception = $Record.Exception
+    $failureType = $exception.GetType().FullName
     while ($exception) {
         if ($exception -is [Text.RegularExpressions.RegexMatchTimeoutException]) {
-            [Console]::Error.WriteLine("$Label - A detection or link pattern exceeded its time limit.")
-            return
+            $failureType = $exception.GetType().FullName
+            $message = 'A detection or link pattern exceeded its time limit.'
+            break
         }
         $exception = $exception.InnerException
     }
-    if ($message -notmatch '^(HTTP [0-9]{3}|Confluence asked the crawler to back off\. Scan stopped\.|Request failed or returned invalid JSON\.|Pagination repeated\.|Expected a paginated results response\.|Unexpected pagination destination\.|Invalid content ID or version\.|Storage body unavailable\.|API returned a different version\.|Attachment download link unavailable\.|Unexpected attachment (destination|response)\.|Invalid crawl target\.|Page link did not resolve(?: uniquely)?\.|Current page space was not returned\.|API returned a different content ID\.|Page version listing (?:is unavailable|returned no revisions)\.)$') {
+    if ($message -notmatch '^(HTTP [0-9]{3}|Confluence asked the crawler to back off\. Scan stopped\.|Request failed or returned invalid JSON\.|Pagination repeated\.|Expected a paginated results response\.|Unexpected pagination destination\.|Invalid content ID or version\.|Storage body unavailable\.|API returned a different version\.|Attachment download link unavailable\.|Unexpected attachment (destination|response)\.|Invalid crawl target\.|Page link did not resolve(?: uniquely)?\.|Current page space was not returned\.|API returned a different content ID\.|Page version listing (?:is unavailable|returned no revisions)\.|A detection or link pattern exceeded its time limit\.)$') {
         $message = 'Unexpected API response or scanner error.'
     }
     [Console]::Error.WriteLine("$Label - $message")
+    if ($detail.Writer) {
+        $fields = @{ 'error.type' = $failureType }
+        if ($message -match '^HTTP ([0-9]{3})$') {
+            $fields['http.response.status_code'] = [int]$Matches[1]
+            $fields['error.type'] = $Matches[1]
+        }
+        $severity = if ($Label -like 'Skipped*' -or $Label -like 'Warning*') { 'WARN' } else { 'ERROR' }
+        if ($Label -like 'Skipped*') { $fields['crawl.disposition'] = 'skipped' }
+        Write-CrawlEvent 'confluence.target.issue' $severity $message $fields
+    }
 }
 
 function Get-AttachmentMaterial([byte[]]$Bytes) {
@@ -901,6 +1077,11 @@ function Get-AttachmentFindings([long]$PageId) {
                 $stats.SkippedAttachments++
                 if ($message -ne 'Attachment exceeds the download size limit.') {
                     Write-ScanError "Skipped attachment on content $PageId" $_
+                } else {
+                    Write-CrawlEvent 'confluence.attachment.skipped' 'WARN' 'Attachment exceeds the size limit.' @{
+                        'crawl.disposition' = 'skipped'
+                        'crawl.attachment.limit_bytes' = $MaxAttachmentBytes
+                    }
                 }
             } else {
                 $stats.Errors++
@@ -936,6 +1117,9 @@ function Add-PageLinks($Content, [string]$DefaultSpace, [uri]$PageUri, $Discover
 
 function Get-PageFindings($Current, [long]$PageId, $Discovered, $JobResult) {
     $latest = Get-PositiveNumber $Current.version.number
+    $JobResult.Version = $latest
+    $detail.Context['crawl.phase'] = 'current'
+    $detail.Context['confluence.revision'] = $latest
     $snapshots = @{}
     $startingErrors = $stats.Errors
     $pageUri = Get-PageWebUri $Current $PageId
@@ -944,11 +1128,15 @@ function Get-PageFindings($Current, [long]$PageId, $Discovered, $JobResult) {
     catch { $stats.Errors++; Write-ScanError "Content $PageId version $latest" $_ }
     if ($latest -gt 1) {
         try {
+            $detail.Context['crawl.phase'] = 'history.list'
+            [void]$detail.Context.Remove('confluence.revision')
             [Console]::Error.WriteLine("HISTORY: listing revisions for page $PageId")
             foreach ($revision in @(Get-Revisions $PageId)) {
                 $version = Get-PositiveNumber $revision.number
                 if ($version -ge $latest -or $snapshots.ContainsKey($version)) { continue }
                 try {
+                    $detail.Context['crawl.phase'] = 'history.read'
+                    $detail.Context['confluence.revision'] = $version
                     [Console]::Error.WriteLine("HISTORY: reading page $PageId revision $version")
                     $revisionUrl = Get-HistoricalUrl $PageId $version
                     $historical = Invoke-Confluence $revisionUrl
@@ -970,6 +1158,8 @@ function Get-PageFindings($Current, [long]$PageId, $Discovered, $JobResult) {
     $JobResult.PageUrl = "$base/pages/viewpage.action?pageId=$PageId"
     $stats.Revisions += $snapshots.Count
     foreach ($version in ($snapshots.Keys | Sort-Object)) {
+        $detail.Context['crawl.phase'] = 'findings'
+        $detail.Context['confluence.revision'] = $version
         $previous = $snapshots[($version - 1)]
         $inherited = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach ($entry in $previous.Content) { [void]$inherited.Add($entry.Secret) }
@@ -1448,6 +1638,7 @@ function Import-CrawlSeeds($State, [string]$SeedPath, $SeedUpdate) {
 
 function Invoke-CrawlJob([string]$JobKey, $State, $Discovered, $JobResult) {
     if ($JobKey.StartsWith('search:', [StringComparison]::Ordinal)) {
+        $detail.Context['crawl.phase'] = 'search'
         $term = [uri]::UnescapeDataString($JobKey.Substring(7))
         $escaped = $term.Replace('\', '\\').Replace('"', '\"')
         $cql = 'type in (page, blogpost) AND text ~ "' + $escaped + '"'
@@ -1459,6 +1650,7 @@ function Invoke-CrawlJob([string]$JobKey, $State, $Discovered, $JobResult) {
     }
 
     if ($JobKey.StartsWith('list:', [StringComparison]::Ordinal)) {
+        $detail.Context['crawl.phase'] = 'listing'
         $endpoint = [uri]($api + 'content')
         $listUri = [uri]$JobKey.Substring(5)
         $batch = Get-ResultsPage $listUri $endpoint.AbsolutePath
@@ -1474,6 +1666,7 @@ function Invoke-CrawlJob([string]$JobKey, $State, $Discovered, $JobResult) {
     }
 
     if ($JobKey.StartsWith('url:', [StringComparison]::Ordinal)) {
+        $detail.Context['crawl.phase'] = 'resolve'
         [Console]::Error.WriteLine("CRAWL: resolving a page link")
         try {
             $JobResult.Priority = 'id:' + (Resolve-CrawlTarget $JobKey)
@@ -1490,6 +1683,8 @@ function Invoke-CrawlJob([string]$JobKey, $State, $Discovered, $JobResult) {
 
     $pageId = Resolve-CrawlTarget $JobKey
     $JobResult.Label = "Content $pageId"
+    $detail.Context['confluence.page.id'] = $pageId
+    $detail.Context['crawl.phase'] = 'current'
     [Console]::Error.WriteLine("CRAWL: loading page $pageId")
     try {
         $current = Invoke-Confluence ($api + ('content/{0}?status=current&expand=body.storage,version,space' -f $pageId))
@@ -1512,6 +1707,8 @@ function Invoke-CrawlJob([string]$JobKey, $State, $Discovered, $JobResult) {
         $JobResult.Rows++
     }
     if ($stats.Errors -eq $startingErrors -and -not $pacing.Halted) {
+        $detail.Context['crawl.phase'] = 'attachments'
+        [void]$detail.Context.Remove('confluence.revision')
         [Console]::Error.WriteLine("ATTACHMENTS: checking certificate and key files on page $pageId")
         Get-AttachmentFindings $pageId | ForEach-Object {
             Write-CrawlFinding $State $_
@@ -1522,6 +1719,17 @@ function Invoke-CrawlJob([string]$JobKey, $State, $Discovered, $JobResult) {
 }
 
 if ($SelfTest) {
+    $detail.Writer = [IO.StringWriter]::new()
+    $detail.RunId = 'self-test'
+    try {
+        Write-CrawlEvent 'confluence.request.retry' 'WARN' 'Synthetic retry.' @{ 'http.response.status_code' = 429 }
+        $event = ConvertFrom-Json -InputObject $detail.Writer.ToString()
+        if ($event.eventName -cne 'confluence.request.retry' -or $event.severityNumber -ne 13 -or
+            $event.attributes.'crawl.run_id' -cne 'self-test' -or $event.attributes.'http.response.status_code' -ne 429) {
+            throw 'Self-test failed: detailed log schema.'
+        }
+    }
+    finally { Close-DetailedLog }
     $basicFixture = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('test-user:synthetic:only'))
     $noPasswordFixture = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('test-user:'))
     $authCases = @(
@@ -1657,17 +1865,6 @@ if (-not $token) { throw 'Confluence personal access token is empty.' }
 $headers = @{ Authorization = "Bearer $token"; Accept = 'application/json' }
 Remove-Variable token
 
-try {
-    $me = Invoke-Confluence ($api + 'user/current')
-    if ($me.type -eq 'anonymous' -or -not ($me.username -or $me.userKey)) {
-        [Console]::Error.WriteLine('Confluence did not return an authenticated user.')
-        exit 2
-    }
-}
-catch { Write-ScanError 'Confluence sign-in failed' $_; exit 2 }
-
-$account = if ($me.username) { $me.username } else { $me.userKey }
-[Console]::Error.WriteLine('Scanning as ' + (ConvertTo-Json -InputObject $account -Compress))
 if ($PageUrl) {
     if ($SeedFile -or $StatePath) { throw '-PageUrl uses a fresh report and cannot be combined with -SeedFile or -StatePath.' }
     $StatePath = $OutputPath + '.state.jsonl'
@@ -1684,102 +1881,196 @@ $state = $null
 $rowsWritten = 0L
 $pagesScanned = 0L
 $seedUpdate = @{ Stamp = $null; Accepted = 0; Invalid = 0 }
+Start-DetailedLog
+$exitCode = 2
 try {
-    if ($SeedFile) {
-        $seedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SeedFile)
-        $journalFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StatePath)
-        $csvFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
-        if ($seedPath -eq $journalFile -or $seedPath -eq $csvFile) {
-            throw 'The seed file must be separate from the crawl state and CSV.'
+    if ($detail.Writer) {
+        $mode = if ($PageUrl) { 'single_page' } elseif ($SeedFile) { 'seeded' } else { 'all_content' }
+        Write-CrawlEvent 'confluence.run.started' 'INFO' 'Scan started.' @{
+            'crawl.mode' = $mode
+            'crawl.request.interval_ms' = $RequestIntervalMs
+            'crawl.request.jitter_ms' = $RequestJitterMs
+            'crawl.attachment.limit_bytes' = $MaxAttachmentBytes
+            'crawl.redact_secrets' = [bool]$RedactSecrets
         }
     }
-    $identity = if ($me.userKey) { $me.userKey } else { $me.username }
-    $state = Open-CrawlState $StatePath $OutputPath ([ordered]@{
-        Site = $base
-        Account = $identity
-        SpaceKey = $SpaceKey
-        Delimiter = [string]$Delimiter
-        RedactSecrets = [bool]$RedactSecrets
-        MaxAttachmentBytes = $MaxAttachmentBytes
-    })
-    if ($PageUrl) {
-        $target = Get-CrawlTarget $PageUrl
-        if (-not $target -or $target.StartsWith('search:')) { throw 'Single-page scan requires a recognized Confluence page URL.' }
-        $pageId = Resolve-CrawlTarget $target
-        Add-CrawlJobs $state @("id:$pageId")
-        [Console]::Error.WriteLine("Single-page scan: content $pageId. CSV: $OutputPath")
-    } elseif ($SeedFile) {
-        Import-CrawlSeeds $state $seedPath $seedUpdate
-        if (-not $seedUpdate.Accepted -and -not ($state.Pending.Count + $state.Completed.Count)) {
-            throw 'The seed file contains no usable Confluence page or search URLs.'
+    try {
+        $me = Invoke-Confluence ($api + 'user/current')
+        if ($me.type -eq 'anonymous' -or -not ($me.username -or $me.userKey)) {
+            [Console]::Error.WriteLine('Confluence did not return an authenticated user.')
+            Write-CrawlEvent 'confluence.auth.failed' 'ERROR' 'Confluence did not return an authenticated user.'
+            exit 2
         }
-    } elseif (-not ($state.Pending.Count + $state.Completed.Count)) {
-        $jobs = @(
-            foreach ($kind in 'page', 'blogpost') {
-                $query = "?limit=25&type=$kind&status=current"
-                if ($SpaceKey) { $query += '&spaceKey=' + [uri]::EscapeDataString($SpaceKey) }
-                'list:' + $api + 'content' + $query
+    }
+    catch { Write-ScanError 'Confluence sign-in failed' $_; exit 2 }
+
+    $account = if ($me.username) { $me.username } else { $me.userKey }
+    [Console]::Error.WriteLine('Scanning as ' + (ConvertTo-Json -InputObject $account -Compress))
+    try {
+        if ($SeedFile) {
+            $seedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SeedFile)
+            $journalFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StatePath)
+            $csvFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+            if ($seedPath -eq $journalFile -or $seedPath -eq $csvFile) {
+                throw 'The seed file must be separate from the crawl state and CSV.'
             }
-        )
-        Add-CrawlJobs $state $jobs
+        }
+        $identity = if ($me.userKey) { $me.userKey } else { $me.username }
+        $state = Open-CrawlState $StatePath $OutputPath ([ordered]@{
+            Site = $base
+            Account = $identity
+            SpaceKey = $SpaceKey
+            Delimiter = [string]$Delimiter
+            RedactSecrets = [bool]$RedactSecrets
+            MaxAttachmentBytes = $MaxAttachmentBytes
+        })
+        Write-CrawlStateOpened $state
+        if ($PageUrl) {
+            $target = Get-CrawlTarget $PageUrl
+            if (-not $target -or $target.StartsWith('search:')) { throw 'Single-page scan requires a recognized Confluence page URL.' }
+            $pageId = Resolve-CrawlTarget $target
+            Add-CrawlJobs $state @("id:$pageId")
+            [Console]::Error.WriteLine("Single-page scan: content $pageId. CSV: $OutputPath")
+        } elseif ($SeedFile) {
+            Import-CrawlSeeds $state $seedPath $seedUpdate
+            Write-CrawlEvent 'confluence.seeds.loaded' 'INFO' 'Seed list processed.' @{
+                'crawl.seed.accepted_count' = $seedUpdate.Accepted
+                'crawl.seed.rejected_count' = $seedUpdate.Invalid
+            }
+            if (-not $seedUpdate.Accepted -and -not ($state.Pending.Count + $state.Completed.Count)) {
+                throw 'The seed file contains no usable Confluence page or search URLs.'
+            }
+        } elseif (-not ($state.Pending.Count + $state.Completed.Count)) {
+            $jobs = @(
+                foreach ($kind in 'page', 'blogpost') {
+                    $query = "?limit=25&type=$kind&status=current"
+                    if ($SpaceKey) { $query += '&spaceKey=' + [uri]::EscapeDataString($SpaceKey) }
+                    'list:' + $api + 'content' + $query
+                }
+            )
+            Add-CrawlJobs $state $jobs
+        }
+        [Console]::Error.WriteLine("Crawl state: $($state.Completed.Count) completed work items, $($state.Pending.Count) pending.")
+        while (-not $pacing.Halted) {
+            $jobKey = Get-NextCrawlJob $state
+            if (-not $jobKey) { break }
+            $detail.Context = @{}
+            if ($detail.Writer) {
+                if ($jobKey -match '^(id|url|list|search):') { $detail.Context['crawl.job.kind'] = $Matches[1] }
+                if ($jobKey -match '^id:([0-9]+)$') { $detail.Context['confluence.page.id'] = [long]$Matches[1] }
+                $jobTimer = [Diagnostics.Stopwatch]::StartNew()
+                Write-CrawlEvent 'confluence.target.started' 'DEBUG' 'Started queued work.'
+            }
+            $discovered = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            $jobResult = @{ Label = 'Crawl work item'; Rows = 0L; Scanned = $false; RevisionUrls = [Collections.Generic.List[string]]::new() }
+            $startingErrors = $stats.Errors
+            $startingSkipped = $stats.SkippedAttachments
+            $startingUnavailable = $stats.Unavailable
+            $startingAttachments = $stats.Attachments
+            try {
+                Invoke-CrawlJob $jobKey $state $discovered $jobResult
+            }
+            catch {
+                if ($state.StorageFailed) { throw }
+                $stats.Errors++
+                Write-ScanError $jobResult.Label $_
+            }
+            if ($PageUrl) { $discovered.Clear() }
+            if ($stats.Errors -gt $startingErrors -or $pacing.Halted) {
+                Defer-CrawlJob $state $jobKey @($discovered)
+                [Console]::Error.WriteLine("$($jobResult.Label) remains pending for the next run.")
+                if ($detail.Writer) {
+                    Write-CrawlEvent 'confluence.target.deferred' 'WARN' 'Target remains pending for retry.' @{
+                        'crawl.disposition' = 'pending_retry'
+                        'crawl.duration_ms' = $jobTimer.ElapsedMilliseconds
+                        'crawl.pending_count' = $state.Pending.Count
+                    }
+                }
+            } else {
+                Commit-CrawlJob $state $jobKey @($discovered) ($stats.SkippedAttachments - $startingSkipped) ($stats.Unavailable - $startingUnavailable) $jobResult.Priority $jobResult
+                $rowsWritten += $jobResult.Rows
+                if ($jobResult.Scanned) {
+                    $pagesScanned++
+                    if ($detail.Writer) {
+                        $detail.Context['crawl.phase'] = 'checkpoint'
+                        $detail.Context['confluence.revision'] = $jobResult.Version
+                        Write-CrawlEvent 'confluence.page.committed' 'INFO' 'Page findings and checkpoint committed.' @{
+                            'crawl.duration_ms' = $jobTimer.ElapsedMilliseconds
+                            'crawl.revision_count' = $jobResult.RevisionUrls.Count
+                            'crawl.attachment_count' = $stats.Attachments - $startingAttachments
+                            'crawl.skipped_attachment_count' = $stats.SkippedAttachments - $startingSkipped
+                            'crawl.finding_count' = $jobResult.Rows
+                            'crawl.discovered_count' = $discovered.Count
+                            'crawl.pending_count' = $state.Pending.Count
+                        }
+                    }
+                } elseif ($detail.Writer) {
+                    $skipped = $stats.Unavailable -gt $startingUnavailable
+                    $outcome = if ($skipped) { 'unavailable' } else { 'completed' }
+                    Write-CrawlEvent 'confluence.target.closed' 'DEBUG' 'Queued work closed.' @{
+                        'crawl.disposition' = $outcome
+                        'crawl.duration_ms' = $jobTimer.ElapsedMilliseconds
+                        'crawl.discovered_count' = $discovered.Count
+                        'crawl.pending_count' = $state.Pending.Count
+                    }
+                }
+            }
+        }
+        $remaining = $state.Pending.Count
+        $skippedAttachments = $state.SkippedAttachments
+        $unavailable = $state.Unavailable
+        $hasFindings = $state.CommittedCsvLength -gt $state.CsvHeaderLength
     }
-    [Console]::Error.WriteLine("Crawl state: $($state.Completed.Count) completed work items, $($state.Pending.Count) pending.")
-    while (-not $pacing.Halted) {
-        $jobKey = Get-NextCrawlJob $state
-        if (-not $jobKey) { break }
-        $discovered = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        $jobResult = @{ Label = 'Crawl work item'; Rows = 0L; Scanned = $false; RevisionUrls = [Collections.Generic.List[string]]::new() }
-        $startingErrors = $stats.Errors
-        $startingSkipped = $stats.SkippedAttachments
-        $startingUnavailable = $stats.Unavailable
-        try {
-            Invoke-CrawlJob $jobKey $state $discovered $jobResult
-        }
-        catch {
-            if ($state.StorageFailed) { throw }
-            $stats.Errors++
-            Write-ScanError $jobResult.Label $_
-        }
-        if ($PageUrl) { $discovered.Clear() }
-        if ($stats.Errors -gt $startingErrors -or $pacing.Halted) {
-            Defer-CrawlJob $state $jobKey @($discovered)
-            [Console]::Error.WriteLine("$($jobResult.Label) remains pending for the next run.")
+    catch {
+        # Give an actionable local error without printing API responses, credentials or seed URLs.
+        $message = $_.Exception.Message
+        if ($message -match '^(Crawl state |CSV |A CSV already|Unsupported CSV delimiter|The seed file |Cannot complete|Single-page scan)') {
+            [Console]::Error.WriteLine($message)
         } else {
-            Commit-CrawlJob $state $jobKey @($discovered) ($stats.SkippedAttachments - $startingSkipped) ($stats.Unavailable - $startingUnavailable) $jobResult.Priority $jobResult
-            $rowsWritten += $jobResult.Rows
-            if ($jobResult.Scanned) { $pagesScanned++ }
+            [Console]::Error.WriteLine('Could not read the seed file or write the crawl state/CSV. Check paths, permissions, free disk space, and whether a second crawl is running.')
         }
+        if ($detail.Writer) {
+            Write-CrawlEvent 'confluence.run.failed' 'ERROR' 'The scan could not proceed.' @{
+                'error.type' = $_.Exception.GetType().FullName
+            }
+        }
+        exit 2
     }
-    $remaining = $state.Pending.Count
-    $skippedAttachments = $state.SkippedAttachments
-    $unavailable = $state.Unavailable
-    $hasFindings = $state.CommittedCsvLength -gt $state.CsvHeaderLength
-}
-catch {
-    # Give an actionable local error without printing API responses, credentials or seed URLs.
-    $message = $_.Exception.Message
-    if ($message -match '^(Crawl state |CSV |A CSV already|Unsupported CSV delimiter|The seed file |Cannot complete|Single-page scan)') {
-        [Console]::Error.WriteLine($message)
-    } else {
-        [Console]::Error.WriteLine('Could not read the seed file or write the crawl state/CSV. Check paths, permissions, free disk space, and whether a second crawl is running.')
+    finally {
+        if ($state) { Close-CrawlState $state }
     }
-    exit 2
+    [Console]::Error.WriteLine("This run committed $pagesScanned pages/posts and $rowsWritten findings. Checked $($stats.Revisions) revisions and $($stats.Attachments) certificate/key attachments.")
+    [Console]::Error.WriteLine("Pending work items: $remaining. Unreadable or missing targets: $unavailable. Errors this run: $($stats.Errors).")
+    if ($skippedAttachments) {
+        [Console]::Error.WriteLine("Skipped $skippedAttachments certificate/key attachments because of size, access, or download restrictions.")
+    }
+    if ($PageUrl -and -not $pagesScanned) {
+        [Console]::Error.WriteLine('Single-page scan did not complete. Check the target and the messages above.')
+        exit 2
+    }
+    if ($remaining -or $pacing.Halted -or $stats.Errors -or $skippedAttachments -or $seedUpdate.Invalid) { exit 2 }
+    $exitCode = if ($hasFindings) { 1 } else { 0 }
+    exit $exitCode
 }
 finally {
-    if ($state) { Close-CrawlState $state }
+    if ($detail.Writer) {
+        $detail.Context = @{}
+        $level = if ($exitCode -eq 2) { 'WARN' } else { 'INFO' }
+        Write-CrawlEvent 'confluence.run.finished' $level 'Scan ended.' @{
+            'crawl.exit_code' = $exitCode
+            'crawl.duration_ms' = $detail.Timer.ElapsedMilliseconds
+            'crawl.page_count' = $pagesScanned
+            'crawl.finding_count' = $rowsWritten
+            'crawl.revision_count' = $stats.Revisions
+            'crawl.attachment_count' = $stats.Attachments
+            'crawl.error_count' = $stats.Errors
+            'crawl.pending_count' = if ($state) { $state.Pending.Count } else { 0 }
+            'crawl.unavailable_count' = if ($state) { $state.Unavailable } else { 0 }
+            'crawl.skipped_attachment_count' = if ($state) { $state.SkippedAttachments } else { 0 }
+        }
+        Close-DetailedLog
+    }
 }
-[Console]::Error.WriteLine("This run committed $pagesScanned pages/posts and $rowsWritten findings. Checked $($stats.Revisions) revisions and $($stats.Attachments) certificate/key attachments.")
-[Console]::Error.WriteLine("Pending work items: $remaining. Unreadable or missing targets: $unavailable. Errors this run: $($stats.Errors).")
-if ($skippedAttachments) {
-    [Console]::Error.WriteLine("Skipped $skippedAttachments certificate/key attachments because of size, access, or download restrictions.")
-}
-if ($PageUrl -and -not $pagesScanned) {
-    [Console]::Error.WriteLine('Single-page scan did not complete. Check the target and the messages above.')
-    exit 2
-}
-if ($remaining -or $pacing.Halted -or $stats.Errors -or $skippedAttachments -or $seedUpdate.Invalid) { exit 2 }
-if ($hasFindings) { exit 1 }
-exit 0
 
 <#
 MIT License
