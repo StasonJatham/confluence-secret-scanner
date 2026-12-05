@@ -163,11 +163,13 @@ function Get-Results([string]$Endpoint, [string]$Query = '') {
 }
 
 function Get-Revisions([long]$PageId) {
+    $emptyListing = $false
     foreach ($experimental in @($historyRoute.Experimental, (-not $historyRoute.Experimental))) {
         $endpoint = if ($experimental) { "$base/rest/experimental/content/$PageId/version/" }
                     else { $api + "content/$PageId/version" }
         try {
             $items = @(Get-Results $endpoint)
+            if (-not $items.Count) { $emptyListing = $true; continue }
             $historyRoute.Experimental = $experimental
             return $items
         }
@@ -175,6 +177,7 @@ function Get-Revisions([long]$PageId) {
             if ($_.Exception.Message -notin 'HTTP 404', 'HTTP 405') { throw }
         }
     }
+    if ($emptyListing) { throw 'Page version listing returned no revisions.' }
     throw 'Page version listing is unavailable.'
 }
 
@@ -426,7 +429,7 @@ $providers = foreach ($definition in $providerPatterns) {
     }
 }
 $passwordLabel = '(?:spring_datasource_password|(?:(?:admin|app|anmelde|anwendungs|benutzer|database|datenbank|db|dienst|login|matomo|piwik|service|system|user|zugangs|verbindungs)[ _-]?)?(?:password|passwort|kennwort)|passwd|pwd|passphrase|geheimwort)'
-$apiKeyLabel = '(?:api[ _-]?key|(?:api|api[ _-]?zugangs)[ _-]?schl(?:\u00fc|ue)ssel)'
+$apiKeyLabel = '(?:api[ _\-\u00a0\u2010\u2011]?key|(?:api|api[ _-]?zugangs)[ _\-\u00a0\u2010\u2011]?schl(?:\u00fc|ue)ssel)'
 $usernameLabel = '(?:user(?:[ _-]?(?:name|id))?|login|account|benutzer(?:[ _-]?name)?|nutzer(?:[ _-]?name)?|anmeldename|benutzerkennung|kennung)'
 $credentialCellLabel = '\A(?i:' + $passwordLabel + '|' + $apiKeyLabel + ')[ \t]*:?\z'
 $usernameCellLabel = '\A(?i:' + $usernameLabel + ')[ \t]*:?\z'
@@ -448,7 +451,8 @@ $assignment = (@'
     (?:zugangs|zugriffs|authentifizierungs|anmelde|aktualisierungs|sicherheits)[ _-]?token
 )
 ["'\u201c\u201d\u00bb\u00ab]?
-(?:[ \t\u00a0]*[:=][ \t\u00a0]*(?:\r?\n[ \t\u00a0]*){0,3}|[ \u00a0]*\t[ \t\u00a0]*|[ \t\u00a0]+lautet[ \t\u00a0]+)
+(?:[ \t\u00a0]*[:=][ \t\u00a0]*(?:\r?\n[ \t\u00a0]*){0,3}|[ \u00a0]*\t[ \t\u00a0]*|
+    [ \t\u00a0]+lautet[ \t\u00a0]+|[ \t\u00a0]+(?:ist|is)[ \t\u00a0]+(?=["'\u201e\u201c\u00bb\u00ab]))
 (?:
     (?<doubleQuoted>"(?<value>(?:\\[^\r\n]|[^"\\\r\n])+)")|'(?<value>[^'\r\n]+)'|
     \u201e(?<value>[^\u201c\r\n]+)\u201c|
@@ -771,7 +775,7 @@ function Get-Editor($User) {
             if (-not $email) { $email = $profile.email }
             if (-not $email) { $email = $profile.emailAddress }
         }
-        catch { }
+        catch { Write-ScanError 'Warning: editor profile lookup failed' $_ }
         if (-not $email) {
             if (-not $lookupState.Loaded) {
                 $lookupState.Loaded = $true
@@ -781,7 +785,7 @@ function Get-Editor($User) {
                         if ($_.username) { $activeUsers['username=' + [uri]::EscapeDataString($_.username)] = $_ }
                     }
                 }
-                catch { }
+                catch { Write-ScanError 'Warning: administrative email lookup failed' $_ }
             }
             $profile = $activeUsers[$identity]
             if ($profile.username) { $name = $profile.username }
@@ -789,6 +793,9 @@ function Get-Editor($User) {
             if (-not $email) { $email = $profile.emailAddress }
         }
         if (-not $name) { $name = $key }
+        if (-not $email) {
+            [Console]::Error.WriteLine('Warning: Confluence returned no email for a finding editor. The email field will be blank.')
+        }
         $users[$identity] = @{ Name = $name; Email = $email }
     }
     $users[$identity]
@@ -796,7 +803,15 @@ function Get-Editor($User) {
 
 function Write-ScanError([string]$Label, $Record) {
     $message = $Record.Exception.Message
-    if ($message -notmatch '^(HTTP [0-9]{3}|Confluence asked the crawler to back off\. Scan stopped\.|Request failed or returned invalid JSON\.|Pagination repeated\.|Expected a paginated results response\.|Unexpected pagination destination\.|Invalid content ID or version\.|Storage body unavailable\.|API returned a different version\.|Attachment download link unavailable\.|Unexpected attachment (destination|response)\.|Invalid crawl target\.|Page link did not resolve(?: uniquely)?\.|Current page space was not returned\.|API returned a different content ID\.|Page version listing is unavailable\.)$') {
+    $exception = $Record.Exception
+    while ($exception) {
+        if ($exception -is [Text.RegularExpressions.RegexMatchTimeoutException]) {
+            [Console]::Error.WriteLine("$Label - A detection or link pattern exceeded its time limit.")
+            return
+        }
+        $exception = $exception.InnerException
+    }
+    if ($message -notmatch '^(HTTP [0-9]{3}|Confluence asked the crawler to back off\. Scan stopped\.|Request failed or returned invalid JSON\.|Pagination repeated\.|Expected a paginated results response\.|Unexpected pagination destination\.|Invalid content ID or version\.|Storage body unavailable\.|API returned a different version\.|Attachment download link unavailable\.|Unexpected attachment (destination|response)\.|Invalid crawl target\.|Page link did not resolve(?: uniquely)?\.|Current page space was not returned\.|API returned a different content ID\.|Page version listing (?:is unavailable|returned no revisions)\.)$') {
         $message = 'Unexpected API response or scanner error.'
     }
     [Console]::Error.WriteLine("$Label - $message")
@@ -1535,6 +1550,14 @@ if ($SelfTest) {
         }
     }
     $assignmentCases = @(
+        @('Password: sample-password', 'sample-password'),
+        @('Passwort: Beispielwert', 'Beispielwert'),
+        @('Kennwort lautet "Beispiel mit Leerzeichen"', 'Beispiel mit Leerzeichen'),
+        @('Password is "sample with spaces"', 'sample with spaces'),
+        @('Passwort ist erforderlich', ''),
+        @('API key: sample-key', 'sample-key'),
+        @(('API Schl' + [char]0x00FC + 'ssel: sample-key'), 'sample-key'),
+        @(('API' + [char]0x2011 + 'Schl' + [char]0x00FC + 'ssel: sample-key'), 'sample-key'),
         @('Driver={PostgreSQL};UID=fixture;PWD={two words; and a }} brace};SSLmode=require', 'two words; and a } brace'),
         @('Server=localhost;User ID=fixture;Password=1234;Encrypt=True', '1234'),
         @('{"password" : "synthetic\"quote"}', 'synthetic"quote'),
@@ -1749,6 +1772,10 @@ finally {
 [Console]::Error.WriteLine("Pending work items: $remaining. Unreadable or missing targets: $unavailable. Errors this run: $($stats.Errors).")
 if ($skippedAttachments) {
     [Console]::Error.WriteLine("Skipped $skippedAttachments certificate/key attachments because of size, access, or download restrictions.")
+}
+if ($PageUrl -and -not $pagesScanned) {
+    [Console]::Error.WriteLine('Single-page scan did not complete. Check the target and the messages above.')
+    exit 2
 }
 if ($remaining -or $pacing.Halted -or $stats.Errors -or $skippedAttachments -or $seedUpdate.Invalid) { exit 2 }
 if ($hasFindings) { exit 1 }
