@@ -2,6 +2,8 @@
 
 A read-only PowerShell scanner for Confluence Data Center. It finds potential secret exposures in pages, blog posts, saved revisions, and current certificate and key attachments. It runs in Windows PowerShell 5.1 with built-in commands and writes a CSV you can open in the offline dashboard.
 
+![Offline dashboard with synthetic findings, credential charts, filters, and a results table](examples/report-screenshot.png)
+
 ## Quick start
 
 1. Save [Scan-Confluence.ps1](Scan-Confluence.ps1) in a private working directory on a machine that can reach your Confluence server.
@@ -51,8 +53,6 @@ Detailed logging is off by default. When enabled without a path, it writes a tim
 Open the dashboard in your browser and select the findings CSV. Use search, filters, and charts to review the findings. Choose **English** or **Deutsch** in the header. **Show secrets** toggles the secret column, which is visible by default. [Open report.html](report.html)
 
 Use your browser’s **Print** or **Save as PDF** to export the charts and current results page. Turn off **Show secrets** first to omit the secret column.
-
-![Offline dashboard with synthetic findings, credential charts, filters, and a results table](examples/report-screenshot.png)
 
 ## Detection coverage
 
