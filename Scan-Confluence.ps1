@@ -425,9 +425,10 @@ $providers = foreach ($definition in $providerPatterns) {
         Excluded = @($excluded)
     }
 }
-$passwordLabel = '(?:(?:(?:admin|app|anmelde|anwendungs|benutzer|database|datenbank|db|dienst|login|matomo|piwik|service|system|user|zugangs|verbindungs)[ _-]?)?(?:password|passwort|kennwort)|passwd|pwd|passphrase|geheimwort)'
+$passwordLabel = '(?:spring_datasource_password|(?:(?:admin|app|anmelde|anwendungs|benutzer|database|datenbank|db|dienst|login|matomo|piwik|service|system|user|zugangs|verbindungs)[ _-]?)?(?:password|passwort|kennwort)|passwd|pwd|passphrase|geheimwort)'
+$apiKeyLabel = '(?:api[ _-]?key|(?:api|api[ _-]?zugangs)[ _-]?schl(?:\u00fc|ue)ssel)'
 $usernameLabel = '(?:user(?:[ _-]?(?:name|id))?|login|account|benutzer(?:[ _-]?name)?|nutzer(?:[ _-]?name)?|anmeldename|benutzerkennung|kennung)'
-$passwordCellLabel = '\A(?i:' + $passwordLabel + ')[ \t]*:?\z'
+$credentialCellLabel = '\A(?i:' + $passwordLabel + '|' + $apiKeyLabel + ')[ \t]*:?\z'
 $usernameCellLabel = '\A(?i:' + $usernameLabel + ')[ \t]*:?\z'
 $nextLine = '[ \t]*\r?\n(?:[ \t]*\r?\n){0,3}[ \t]*'
 $pairedLogin = '(?im)^[ \t]*' + $usernameLabel + '[ \t]*:?' + $nextLine +
@@ -436,27 +437,33 @@ $pairedLogin = '(?im)^[ \t]*' + $usernameLabel + '[ \t]*:?' + $nextLine +
 $assignment = (@'
 (?ix)\b
 (?:
-    __PASSWORD_LABEL__|api[ _-]?key|client[ _-]?secret|
+    __PASSWORD_LABEL__|__API_KEY_LABEL__|client[ _-]?secret|
     (?:access|auth|api|refresh|personal[ _-]?access)[ _-]?token|secret[ _-]?key|
     aws[ _-]?(?:secret[ _-]?access[ _-]?key|session[ _-]?token)|
     (?:tls|mtls|gpg|pgp|keystore|truststore|key[ _-]?store|trust[ _-]?store|pkcs12|pfx)[ _-]?(?:passphrase|password|passwort|kennwort|psk)|
     (?:jwt[ _-]?)?(?:signing|encryption|hmac|pre[ _-]?shared)[ _-]?(?:key|secret)|
     (?:zertifikats|schl(?:\u00fc|ue)ssel)[ _-]?(?:passwort|kennwort|passphrase)|
-    (?:api|api[ _-]?zugangs|zugangs|zugriffs|authentifizierungs|dienstkonto)[ _-]?schl(?:\u00fc|ue)ssel|
+    (?:zugangs|zugriffs|authentifizierungs|dienstkonto)[ _-]?schl(?:\u00fc|ue)ssel|
     geheimer[ _-]schl(?:\u00fc|ue)ssel|(?:client|anwendungs)[ _-]?geheimnis|
     (?:zugangs|zugriffs|authentifizierungs|anmelde|aktualisierungs|sicherheits)[ _-]?token
 )
 ["'\u201c\u201d\u00bb\u00ab]?
 (?:[ \t\u00a0]*[:=][ \t\u00a0]*(?:\r?\n[ \t\u00a0]*){0,3}|[ \u00a0]*\t[ \t\u00a0]*|[ \t\u00a0]+lautet[ \t\u00a0]+)
 (?:
-    "(?<value>[^"\r\n]+)"|'(?<value>[^'\r\n]+)'|
+    (?<doubleQuoted>"(?<value>(?:\\[^\r\n]|[^"\\\r\n])+)")|'(?<value>[^'\r\n]+)'|
     \u201e(?<value>[^\u201c\r\n]+)\u201c|
     \u201c(?<value>[^\u201d\r\n]+)\u201d|
     \u00bb(?<value>[^\u00ab\r\n]+)\u00ab|
     \u00ab(?<value>[^\u00bb\r\n]+)\u00bb|
-    (?<value>[^\s<>"'\u201e\u201c\u201d\u00bb\u00ab]+)
+    (?<unquoted>(?<value>[^\s<>"'\u201e\u201c\u201d\u00bb\u00ab]+))
 )
-'@).Replace('__PASSWORD_LABEL__', $passwordLabel)
+'@).Replace('__PASSWORD_LABEL__', $passwordLabel).Replace('__API_KEY_LABEL__', $apiKeyLabel)
+$connectionValue = @'
+(?ix)\A(?:password|pwd)[ \t]*=[ \t]*
+(?:\{(?<brace>(?:[^}]|}})*)\}| "(?<double>(?:[^"]|"")*)" |
+   '(?<single>(?:[^']|'')*)' | (?<bare>(?![{"'])[^;]*))
+[ \t]*(?=;|\z)
+'@
 $placeholder = '\A(?i:\$\{.*\}|\$[a-z_]\w*|\{\{.*\}\}|<.*>|\*+|x{3,}|redacted|masked|example|changeme|your[-_].*|none|null|true|false|n/a|redigiert|maskiert|beispiel|platzhalter|siehe|nicht[ _-]gesetzt|hier[ _-]eintragen|dein[-_].*)\z'
 $markup = '<!\[CDATA\[(.*?)\]\]>|</?([\w:-]+)\b(?:[^>"'']|"[^"]*"|''[^'']*'')*>'
 
@@ -475,7 +482,7 @@ function Get-PlainText([string]$Storage) {
 
 function Get-TableSecrets([string]$Storage) {
     foreach ($table in [regex]::Matches($Storage, '(?is)<table\b[^>]*>(.*?)</table\s*>')) {
-        $passwordColumns = @()
+        $credentialColumns = @()
         foreach ($row in [regex]::Matches($table.Groups[1].Value, '(?is)<tr\b[^>]*>(.*?)</tr\s*>')) {
             $cells = @(
                 foreach ($cell in [regex]::Matches($row.Groups[1].Value, '(?is)<t[dh]\b[^>]*>(.*?)</t[dh]\s*>')) {
@@ -484,27 +491,64 @@ function Get-TableSecrets([string]$Storage) {
             )
             $labels = @(
                 for ($column = 0; $column -lt $cells.Count; $column++) {
-                    if ($cells[$column] -match $passwordCellLabel) { $column }
+                    if ($cells[$column] -match $credentialCellLabel) { $column }
                 }
             )
             $allHeaders = [regex]::Matches($row.Groups[1].Value, '(?i)<th\b').Count -eq $cells.Count
             if ($labels.Count -and ($allHeaders -or ($cells -match $usernameCellLabel))) {
-                $passwordColumns = $labels
+                $credentialColumns = $labels
                 continue
             }
-            $values = @($passwordColumns)
+            $values = @($credentialColumns)
             foreach ($column in $labels) { $values += $column + 1 }
             foreach ($column in $values) {
                 if ($column -ge $cells.Count) { continue }
                 $secret = $cells[$column]
                 if ($secret -and $secret -notmatch $placeholder -and
-                    $secret -notmatch $passwordCellLabel -and $secret -notmatch $usernameCellLabel -and
+                    $secret -notmatch $credentialCellLabel -and $secret -notmatch $usernameCellLabel -and
                     $secret -notmatch '[\r\n]') {
                     [pscustomobject]@{ Rule = 'credential_assignment'; Secret = $secret }
                 }
             }
         }
     }
+}
+
+function Get-AssignmentValue([string]$Text, [Text.RegularExpressions.Match]$Match) {
+    $value = $Match.Groups['value'].Value
+    $quoted = $Match.Groups['doubleQuoted']
+    if ($quoted.Success -and $Match.Index -gt 0 -and $Text[$Match.Index - 1] -eq '"' -and
+        $Match.Value -match '^[^"]+"\s*:\s*"') {
+        try { return (ConvertFrom-Json -InputObject ('{"value":' + $quoted.Value + '}')).value }
+        catch { }
+    }
+
+    $passwordField = $Match.Value -match '^(?i:password|pwd)[ \t]*='
+    $maybeInstruction = $Match.Groups['unquoted'].Success -and $value -in 'auf', 'see'
+    if ($maybeInstruction) {
+        $valueStart = $Match.Groups['value'].Index
+        $valueEnd = $Text.IndexOf([char]10, $valueStart)
+        if ($valueEnd -lt 0) { $valueEnd = $Text.Length }
+        if ($Text.Substring($valueStart, $valueEnd - $valueStart) -match
+            '^(?:auf[ \t]+Anfrage|see[ \t]+(?:the[ \t]+)?vault)[.!]?\s*$') { return }
+    }
+    if ($passwordField) {
+        $lineEnd = $Text.IndexOf([char]10, $Match.Index)
+        if ($lineEnd -lt 0) { $lineEnd = $Text.Length }
+        $tail = $Text.Substring($Match.Index, $lineEnd - $Match.Index).TrimEnd([char]13)
+        $lineStart = $Text.LastIndexOf([char]10, $Match.Index) + 1
+        $line = $Text.Substring($lineStart, $lineEnd - $lineStart)
+        if ($line.Contains(';') -and $line -match '(?:^|;)[ \t]*(?:driver|dsn|server|data[ \t]+source|host|uid|user[ \t]+id|database)[ \t]*=') {
+            $field = [regex]::Match($tail, $connectionValue)
+            if ($field.Success) {
+                if ($field.Groups['brace'].Success) { return $field.Groups['brace'].Value.Replace('}}', '}') }
+                if ($field.Groups['double'].Success) { return $field.Groups['double'].Value.Replace('""', '"') }
+                if ($field.Groups['single'].Success) { return $field.Groups['single'].Value.Replace("''", "'") }
+                return $field.Groups['bare'].Value.Trim()
+            }
+        }
+    }
+    $value.Trim()
 }
 
 function Get-ArmoredMaterial([string]$Text) {
@@ -581,7 +625,8 @@ function Get-SecretMatches([string]$Text, [string]$Raw = '') {
     }
     foreach ($pattern in @($assignment, $pairedLogin)) {
         foreach ($match in [regex]::Matches($Text, $pattern)) {
-            $secret = $match.Groups['value'].Value.Trim()
+            $secret = if ($pattern -eq $assignment) { Get-AssignmentValue $Text $match }
+                      else { $match.Groups['value'].Value.Trim() }
             if ($secret -and $secret -notmatch $placeholder) {
                 [pscustomobject]@{ Rule = 'credential_assignment'; Secret = $secret }
             }
@@ -1404,6 +1449,29 @@ function Invoke-CrawlJob([string]$JobKey, $State, $Discovered, $JobResult) {
 }
 
 if ($SelfTest) {
+    $assignmentCases = @(
+        @('Driver={PostgreSQL};UID=fixture;PWD={two words; and a }} brace};SSLmode=require', 'two words; and a } brace'),
+        @('Server=localhost;User ID=fixture;Password=1234;Encrypt=True', '1234'),
+        @('{"password" : "synthetic\"quote"}', 'synthetic"quote'),
+        @('SPRING_DATASOURCE_PASSWORD=synthetic-value', 'synthetic-value'),
+        @('Password: sample;literal', 'sample;literal'),
+        @('Passwort: auf Anfrage', ''),
+        @("Password:$([char]10)see vault.", ''),
+        @('Passwort: "auf Anfrage"', 'auf Anfrage')
+    )
+    foreach ($case in $assignmentCases) {
+        $found = @(Get-SecretMatches $case[0] | Where-Object { $_.Rule -eq 'credential_assignment' })
+        if (($case[1] -and ($found.Count -ne 1 -or $found[0].Secret -cne $case[1])) -or
+            (-not $case[1] -and $found.Count)) {
+            throw 'Self-test failed: extracting a literal credential assignment.'
+        }
+    }
+    $apiColumn = '<table><tr><th>System</th><th><p>API-Schl' + [char]0x00FC +
+        'ssel</p></th></tr><tr><td>Example</td><td><p>synthetic-key</p></td></tr></table>'
+    $tableFindings = @(Get-TableSecrets $apiColumn)
+    if ($tableFindings.Count -ne 1 -or $tableFindings[0].Secret -cne 'synthetic-key') {
+        throw 'Self-test failed: German API key table column.'
+    }
     $german = 'API-Schl' + [char]0x00FC + 'ssel: synthetic-test-value'
     $certificate = "-----BEGIN CERTIFICATE-----$([char]10)Zml4dHVyZQ==$([char]10)-----END CERTIFICATE-----"
     $fixture = @(
