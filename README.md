@@ -35,6 +35,8 @@ Exit codes are `0` for no findings, `1` for findings, and `2` for an incomplete 
 
 Open [report.html](report.html) in a browser and choose your findings CSV. The report stays local and provides search, filters, and charts. Choose English or Deutsch in the header. Secret values are shown by default. Turn off Show secrets to hide the column. For a management copy, use your browser’s Print or Save as PDF. The print layout includes the charts and current results page. Turn off Show secrets before printing if you want to omit the secret column.
 
+![Offline report with synthetic findings showing credential charts, filters, and the results table](examples/report-screenshot.png)
+
 ## Coverage and verification
 
 Rules identify potential exposures for review. Unlabeled passwords can be missed, and examples can trigger findings. Historical attribution depends on the available revisions and account metadata. Attachment scanning checks the current version of selected certificate and key files, with a 2 MiB default size limit.
