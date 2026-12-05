@@ -816,7 +816,7 @@ function Add-PageLinks($Content, [string]$DefaultSpace, [uri]$PageUri, $Discover
     }
 }
 
-function Get-PageFindings($Current, [long]$PageId, $Discovered) {
+function Get-PageFindings($Current, [long]$PageId, $Discovered, $JobResult) {
     $latest = Get-PositiveNumber $Current.version.number
     $snapshots = @{}
     $startingErrors = $stats.Errors
@@ -832,13 +832,15 @@ function Get-PageFindings($Current, [long]$PageId, $Discovered) {
                 if ($version -ge $latest -or $snapshots.ContainsKey($version)) { continue }
                 try {
                     [Console]::Error.WriteLine("HISTORY: reading page $PageId revision $version")
-                    $historical = Invoke-Confluence (Get-HistoricalUrl $PageId $version)
+                    $revisionUrl = Get-HistoricalUrl $PageId $version
+                    $historical = Invoke-Confluence $revisionUrl
                     if ((Get-PositiveNumber $historical.version.number) -ne $version) {
                         throw 'API returned a different version.'
                     }
                     $historicalUri = if ($historical._links.webui) { Get-PageWebUri $historical $PageId } else { $pageUri }
                     Add-PageLinks $historical ([string]$Current.space.key) $historicalUri $Discovered
                     $snapshots[$version] = Get-Snapshot $historical $revision
+                    $JobResult.RevisionUrls.Add($revisionUrl)
                 }
                 catch { $stats.Errors++; Write-ScanError "Content $PageId version $version" $_ }
             }
@@ -847,6 +849,7 @@ function Get-PageFindings($Current, [long]$PageId, $Discovered) {
     }
     if ($stats.Errors -gt $startingErrors) { return }
     [Console]::Error.WriteLine("SCAN: reporting findings from $($snapshots.Count) revisions on page $PageId")
+    $JobResult.PageUrl = "$base/pages/viewpage.action?pageId=$PageId"
     $stats.Revisions += $snapshots.Count
     foreach ($version in ($snapshots.Keys | Sort-Object)) {
         $previous = $snapshots[($version - 1)]
@@ -1229,15 +1232,20 @@ function Defer-CrawlJob($State, [string]$Key, [string[]]$Jobs) {
     # Replay puts the failed item after the independent work. Leave it dequeued in this run.
 }
 
-function Commit-CrawlJob($State, [string]$Key, [string[]]$NewKeys, [int]$SkippedAttachments, [int]$Unavailable, [string]$Priority) {
+function Commit-CrawlJob($State, [string]$Key, [string[]]$NewKeys, [int]$SkippedAttachments, [int]$Unavailable, [string]$Priority, $PageResult) {
     if (-not $State.Pending.ContainsKey($Key)) { throw 'Cannot complete an unknown crawl job.' }
     $new = @(Select-NewCrawlJobs $State $NewKeys)
     try {
         $State.Csv.Flush($true)
-        Save-CrawlRecord $State @{
+        $record = @{
             CsvLength = $State.Csv.Length; Done = $Key; Jobs = $new
             SkippedAttachments = $SkippedAttachments; Unavailable = $Unavailable; Priority = $Priority
         }
+        if ($PageResult -and $PageResult.PageUrl) {
+            $record.PageUrl = $PageResult.PageUrl
+            $record.RevisionUrls = $PageResult.RevisionUrls.ToArray()
+        }
+        Save-CrawlRecord $State $record
         $State.CommittedCsvLength = $State.Csv.Length
         $State.SkippedAttachments += $SkippedAttachments
         $State.Unavailable += $Unavailable
@@ -1381,7 +1389,7 @@ function Invoke-CrawlJob([string]$JobKey, $State, $Discovered, $JobResult) {
         if ($current.space.key -ine $SpaceKey) { return }
     }
     $startingErrors = $stats.Errors
-    Get-PageFindings $current $pageId $Discovered | ForEach-Object {
+    Get-PageFindings $current $pageId $Discovered $JobResult | ForEach-Object {
         Write-CrawlFinding $State $_
         $JobResult.Rows++
     }
@@ -1544,7 +1552,7 @@ try {
         $jobKey = Get-NextCrawlJob $state
         if (-not $jobKey) { break }
         $discovered = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        $jobResult = @{ Label = 'Crawl work item'; Rows = 0L; Scanned = $false }
+        $jobResult = @{ Label = 'Crawl work item'; Rows = 0L; Scanned = $false; RevisionUrls = [Collections.Generic.List[string]]::new() }
         $startingErrors = $stats.Errors
         $startingSkipped = $stats.SkippedAttachments
         $startingUnavailable = $stats.Unavailable
@@ -1561,7 +1569,7 @@ try {
             Defer-CrawlJob $state $jobKey @($discovered)
             [Console]::Error.WriteLine("$($jobResult.Label) remains pending for the next run.")
         } else {
-            Commit-CrawlJob $state $jobKey @($discovered) ($stats.SkippedAttachments - $startingSkipped) ($stats.Unavailable - $startingUnavailable) $jobResult.Priority
+            Commit-CrawlJob $state $jobKey @($discovered) ($stats.SkippedAttachments - $startingSkipped) ($stats.Unavailable - $startingUnavailable) $jobResult.Priority $jobResult
             $rowsWritten += $jobResult.Rows
             if ($jobResult.Scanned) { $pagesScanned++ }
         }

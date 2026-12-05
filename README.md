@@ -27,7 +27,7 @@ This scans that page, its history, and its certificate and key attachments witho
 
 Findings appear in red in an interactive console. The CSV contains `secret`, `rule`, `url`, `responsible_user`, and `email`. Secret values are included by default. Use `-RedactSecrets` with a new report to mask them. Treat CSVs, seed lists, configured scripts, and state journals as sensitive.
 
-A regular crawl writes `findings.csv` and `findings.csv.state.jsonl`. Keep the two files together. Restart with the same settings to resume without rescanning completed pages. Add new seed URLs before restarting. Use a new report and state for a fresh scan.
+A regular crawl writes `findings.csv` and `findings.csv.state.jsonl`. Keep the two files together. Restart with the same settings to resume without rescanning completed pages. Add new seed URLs before restarting. Use a new report and state for a fresh scan. Newly completed pages record their full page URL and historical revision URLs in the journal.
 
 Exit codes are `0` for no findings, `1` for findings, and `2` for an incomplete scan or error. Unavailable targets and skipped attachments are reported in the console summary.
 
