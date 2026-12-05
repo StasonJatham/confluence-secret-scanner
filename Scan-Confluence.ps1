@@ -613,8 +613,66 @@ function Get-KeyMaterial([string]$Text) {
     }
 }
 
+function Get-LiteralAuthPassword([string]$Credentials) {
+    $separator = $Credentials.IndexOf(':')
+    if ($separator -le 0 -or $separator -eq $Credentials.Length - 1 -or
+        $Credentials -match '[\x00-\x1f\x7f]') { return }
+    $name = $Credentials.Substring(0, $separator)
+    $password = $Credentials.Substring($separator + 1)
+    if ($name.Trim() -and $password.Trim() -and $password.Trim() -notmatch $placeholder) { $password }
+}
+
+function Get-StructuredAuthSecrets([string]$Text) {
+    $basic = '(?im)^[ \t]*(?:Authorization|Proxy-Authorization):[ \t]*Basic[ \t]+(?<encoded>[A-Za-z0-9+/]{4,4096}={0,2})[ \t]*\r?$'
+    foreach ($match in [regex]::Matches($Text, $basic)) {
+        $encoded = $match.Groups['encoded'].Value
+        try {
+            # Validate the pair without replacing the original header value in the report.
+            $decoded = [Text.Encoding]::GetEncoding(28591).GetString([Convert]::FromBase64String($encoded))
+        }
+        catch [FormatException] { continue }
+        if (Get-LiteralAuthPassword $decoded) {
+            [pscustomobject]@{ Rule = 'http_basic_auth'; Secret = $encoded }
+        }
+    }
+
+    $curl = '(?im)^[ \t]*(?:\$[ \t]+)?curl(?:\.exe)?[ \t]+(?<args>[^\r\n]{1,2048})(?=\r?$)'
+    $argumentPattern = '(?:"[^"\r\n]*"|''[^''\r\n]*''|[^\s"'';&|<>]+)+|[;&|<>]'
+    foreach ($command in [regex]::Matches($Text, $curl)) {
+        $arguments = [regex]::Matches($command.Groups['args'].Value, $argumentPattern)
+        for ($i = 0; $i -lt $arguments.Count; $i++) {
+            $argument = $arguments[$i].Value
+            if ($argument -cin '--', ';', '&', '|', '<', '>') { break }
+            if ($argument -cnotmatch '\A(?:-u(?:=?(?<inline>.+))?|--user(?:=(?<inline>.+))?)\z') { continue }
+            $credential = $Matches['inline']
+            if (-not $credential) {
+                if ($i + 1 -ge $arguments.Count) { break }
+                $credential = $arguments[++$i].Value
+                if ($credential -cin '--', ';', '&', '|', '<', '>') { break }
+            }
+            if ($credential.Length -gt 1024) { continue }
+            $literal = $credential -cmatch "\A'[^']*'\z"
+            if ($literal -or $credential -cmatch '\A"[^"]*"\z') {
+                $credential = $credential.Substring(1, $credential.Length - 2)
+            } elseif ($credential -match '["'']') { continue }
+            if (-not $literal -and $credential -match '[\\\x60]|\$(?:[\w{(@*?#$!-])|%[A-Za-z_]\w*%') { continue }
+            $password = Get-LiteralAuthPassword $credential
+            if ($password) { [pscustomobject]@{ Rule = 'curl_user_password'; Secret = $password } }
+        }
+    }
+
+    $netrc = '(?m)^[ \t]*(?:machine[ \t]+[A-Za-z0-9_.:-]{1,255}|default)[ \t\r\n]{1,32}login[ \t]+[^\s"''<>]{1,256}[ \t\r\n]{1,32}password[ \t]+(?:"(?<value>[^"\r\n\\]{1,512})"|(?<value>[^\s"''<>]{1,512}))(?=[ \t\r\n]|\z)'
+    foreach ($match in [regex]::Matches($Text, $netrc)) {
+        $password = $match.Groups['value'].Value
+        if ($password.Trim() -and $password.Trim() -notmatch $placeholder) {
+            [pscustomobject]@{ Rule = 'netrc_password'; Secret = $password }
+        }
+    }
+}
+
 function Get-SecretMatches([string]$Text, [string]$Raw = '') {
     Get-KeyMaterial $Text
+    Get-StructuredAuthSecrets $Text
     foreach ($rule in $rules.Keys) {
         $group = if ($rule -in 'bearer_token', 'credential_in_url', 'matomo_token_auth') { 1 } else { 0 }
         foreach ($source in @($Text, $Raw)) {
@@ -1449,6 +1507,33 @@ function Invoke-CrawlJob([string]$JobKey, $State, $Discovered, $JobResult) {
 }
 
 if ($SelfTest) {
+    $basicFixture = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('test-user:synthetic:only'))
+    $noPasswordFixture = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('test-user:'))
+    $authCases = @(
+        @("Authorization: Basic $basicFixture", 'http_basic_auth', $basicFixture),
+        @("Proxy-Authorization: Basic $basicFixture", 'http_basic_auth', $basicFixture),
+        @('curl -u "test-user:synthetic: only" https://example.test', 'curl_user_password', 'synthetic: only'),
+        @("curl --user='test-user:synthetic-only' https://example.test", 'curl_user_password', 'synthetic-only'),
+        @("curl -u'test-user:synthetic-only' https://example.test", 'curl_user_password', 'synthetic-only'),
+        @("machine example.test$([char]10)login test-user$([char]10)password synthetic-only", 'netrc_password', 'synthetic-only'),
+        @('default login test-user password "synthetic only"', 'netrc_password', 'synthetic only'),
+        @("Authorization: Basic $noPasswordFixture", '', ''),
+        @('Authorization: Basic invalidbase64', '', ''),
+        @('curl -u "test-user:$PASSWORD" https://example.test', '', ''),
+        @('curl -u test-user https://example.test', '', ''),
+        @('curl -H "x-debug: -u test-user:demo" https://example.test', '', ''),
+        @('curl https://example.test; echo -u test-user:synthetic-only', '', ''),
+        @('curl -u; echo -u test-user:synthetic-only', '', ''),
+        @('machine example.test login test-user password redacted', '', ''),
+        @('login test-user password synthetic-only', '', '')
+    )
+    foreach ($case in $authCases) {
+        $found = @(Get-StructuredAuthSecrets $case[0])
+        if (($case[1] -and ($found.Count -ne 1 -or $found[0].Rule -cne $case[1] -or $found[0].Secret -cne $case[2])) -or
+            (-not $case[1] -and $found.Count)) {
+            throw 'Self-test failed: structured authentication detection.'
+        }
+    }
     $assignmentCases = @(
         @('Driver={PostgreSQL};UID=fixture;PWD={two words; and a }} brace};SSLmode=require', 'two words; and a } brace'),
         @('Server=localhost;User ID=fixture;Password=1234;Encrypt=True', '1234'),
