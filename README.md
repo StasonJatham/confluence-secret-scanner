@@ -17,6 +17,14 @@ A read-only PowerShell scanner for Confluence Data Center. It finds potential se
 
 The crawler follows recognized same-origin page links, paces requests with jitter, and honors `Retry-After` during retries.
 
+### Parallel crawling
+
+```powershell
+.\Scan-Confluence.ps1 -ParallelRequests 5
+```
+
+Set `-ParallelRequests` to a value from 1 to 5. The default is 1. Parallel mode overlaps requests across pages and shares one request limiter and backoff across workers. One writer owns the CSV, crawl journal, and optional diagnostics log. Parallel findings appear as pages finish, so their order can vary between runs. The setting can change when resuming a crawl. Single-page scans run sequentially.
+
 ## Scan a single page
 
 ```powershell

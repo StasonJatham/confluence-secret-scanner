@@ -10,6 +10,7 @@ param(
     [string]$PageUrl,
     [string]$StatePath,
     [string]$OutputPath,
+    [ValidateRange(1, 5)][int]$ParallelRequests = 1,
     [switch]$DetailedLog,
     [string]$LogPath,
     [char]$Delimiter = ',',
@@ -28,7 +29,8 @@ $SeedUrlsFile = ''                                    # Optional: full path to y
 
 $ErrorActionPreference = 'Stop'
 $pacing = @{ Started = $false; Halted = $false }
-$historyRoute = @{ Experimental = $false }
+$historyRoute = [hashtable]::Synchronized(@{ Experimental = $false })
+$requestGate = $null
 $detail = @{ Writer = $null; Context = @{}; CrawlId = $null }
 
 function Close-DetailedLog {
@@ -39,8 +41,14 @@ function Close-DetailedLog {
     catch { [Console]::Error.WriteLine('Warning: could not close the detailed log cleanly.') }
 }
 
-function Write-CrawlEvent([string]$Name, [string]$Severity, [string]$Body, [hashtable]$Fields = @{}) {
+function Write-CrawlEvent([string]$Name, [string]$Severity, [string]$Body, [hashtable]$Fields = @{}, [string]$Timestamp = [DateTime]::UtcNow.ToString('o')) {
     if (-not $detail.Writer) { return }
+    if ($null -ne $detail.Events) {
+        $attributes = $detail.Context.Clone()
+        foreach ($key in $Fields.Keys) { $attributes[$key] = $Fields[$key] }
+        $detail.Events.Add(@{ Name = $Name; Severity = $Severity; Body = $Body; Fields = $attributes; Timestamp = $Timestamp })
+        return
+    }
     try {
         $attributes = @{ 'crawl.run_id' = $detail.RunId }
         if ($detail.CrawlId) { $attributes['crawl.id'] = $detail.CrawlId }
@@ -49,7 +57,7 @@ function Write-CrawlEvent([string]$Name, [string]$Severity, [string]$Body, [hash
         $level = @{ DEBUG = 5; INFO = 9; WARN = 13; ERROR = 17 }
         $entry = [ordered]@{
             schemaVersion = 1
-            timestamp = [DateTime]::UtcNow.ToString('o')
+            timestamp = $Timestamp
             severityText = $Severity
             severityNumber = $level[$Severity]
             eventName = $Name
@@ -193,11 +201,40 @@ function Read-AttachmentBytes([uri]$Url) {
     finally { $response.Dispose() }
 }
 
+function Wait-CrawlRequestSlot {
+    $clock = $requestGate.Clock
+    while ($true) {
+        [Threading.Monitor]::Enter($requestGate)
+        try {
+            if ($pacing.Halted) { throw 'Confluence asked the crawler to back off. Scan stopped.' }
+            $now = $clock.ElapsedMilliseconds
+            $wait = [Math]::Max($requestGate.Next, $requestGate.Backoff) - $now
+            if ($wait -le 0) {
+                $jitter = Get-Random -Minimum 0 -Maximum ($RequestJitterMs + 1)
+                $requestGate.Next = $now + $RequestIntervalMs + $jitter
+                return
+            }
+        }
+        finally { [Threading.Monitor]::Exit($requestGate) }
+        Start-Sleep -Milliseconds ([int][Math]::Min($wait, 250))
+    }
+}
+
+function Set-CrawlBackoff([int]$Seconds) {
+    [Threading.Monitor]::Enter($requestGate)
+    try {
+        $deadline = $requestGate.Clock.ElapsedMilliseconds + 1000L * $Seconds
+        $requestGate.Backoff = [Math]::Max($requestGate.Backoff, $deadline)
+    }
+    finally { [Threading.Monitor]::Exit($requestGate) }
+}
+
 function Invoke-Confluence([uri]$Url, [switch]$AsAttachment) {
     $operation = if ($detail.Writer) { Get-RequestLogOperation $Url ([bool]$AsAttachment) }
     for ($attempt = 0; $attempt -lt 4; $attempt++) {
         if ($pacing.Halted) { throw 'Confluence asked the crawler to back off. Scan stopped.' }
-        if ($pacing.Started) {
+        if ($requestGate) { Wait-CrawlRequestSlot }
+        elseif ($pacing.Started) {
             $jitter = Get-Random -Minimum 0 -Maximum ($RequestJitterMs + 1)
             Start-Sleep -Milliseconds ($RequestIntervalMs + $jitter)
         }
@@ -264,7 +301,8 @@ function Invoke-Confluence([uri]$Url, [switch]$AsAttachment) {
                         $requestFields['crawl.backoff_seconds'] = $delay
                         Write-CrawlEvent 'confluence.request.retry' 'WARN' 'Retrying a Confluence request.' $requestFields
                     }
-                    Start-Sleep -Seconds ([int]$delay)
+                    if ($requestGate -and ($retryDelay -or $status -in 429, 503)) { Set-CrawlBackoff ([int]$delay) }
+                    else { Start-Sleep -Seconds ([int]$delay) }
                     continue
                 }
             }
@@ -922,6 +960,13 @@ $users = @{}
 $activeUsers = @{}
 $lookupState = @{ Loaded = $false }
 function Get-Editor($User) {
+    if (-not $requestGate) { return (Resolve-Editor $User) }
+    [Threading.Monitor]::Enter($users)
+    try { Resolve-Editor $User }
+    finally { [Threading.Monitor]::Exit($users) }
+}
+
+function Resolve-Editor($User) {
     $name = $User.username
     $key = $User.userKey
     $email = $User.email
@@ -1583,6 +1628,10 @@ function Reset-CrawlJobOutput($State) {
 }
 
 function Write-CrawlFinding($State, $Row) {
+    if ($null -ne $State.Findings) {
+        $State.Findings.Add($Row)
+        return
+    }
     $csvRow = [ordered]@{}
     foreach ($name in 'secret', 'rule', 'url', 'responsible_user', 'email') {
         $value = $Row.$name
@@ -1717,6 +1766,70 @@ function Invoke-CrawlJob([string]$JobKey, $State, $Discovered, $JobResult) {
         }
     }
     $JobResult.Scanned = $true
+}
+
+function New-CrawlWorkerPool {
+    $session = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $tokens = $null
+    $parseErrors = $null
+    $root = [Management.Automation.Language.Parser]::ParseFile($MyInvocation.PSCommandPath, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count) { throw 'Could not load crawl worker functions.' }
+    foreach ($definition in $root.EndBlock.Statements) {
+        if ($definition -is [Management.Automation.Language.FunctionDefinitionAst]) {
+            $body = $definition.Body.Extent.Text
+            $code = $body.Substring(1, $body.Length - 2)
+            if ($definition.Parameters.Count) {
+                $parameters = ($definition.Parameters | ForEach-Object { $_.Extent.Text }) -join ','
+                $code = "param($parameters)`n$code"
+            }
+            $session.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new(
+                $definition.Name, $code))
+        }
+    }
+    foreach ($name in 'base', 'api', 'origin', 'headers', 'SpaceKey', 'RedactSecrets', 'MaxAttachmentBytes',
+        'RequestIntervalMs', 'RequestJitterMs', 'pacing', 'requestGate', 'historyRoute', 'users',
+        'activeUsers', 'lookupState', 'rules', 'providers', 'armoredMaterial', 'ssh2ArmoredPublic',
+        'sshPublic', 'encodedTls', 'jwkObject', 'credentialCellLabel', 'usernameCellLabel',
+        'pairedLogin', 'assignment', 'connectionValue', 'placeholder', 'markup') {
+        $session.Variables.Add([Management.Automation.Runspaces.SessionStateVariableEntry]::new(
+            $name, (Get-Variable -Name $name -ValueOnly), ''))
+    }
+    $pool = [RunspaceFactory]::CreateRunspacePool(1, $ParallelRequests, $session, $Host)
+    try { $pool.Open(); $pool }
+    catch { $pool.Dispose(); throw }
+}
+
+function Invoke-ParallelPage([string]$JobKey, [bool]$LogEvents) {
+    $ErrorActionPreference = 'Stop'
+    $stats = @{ Errors = 0; Revisions = 0; Attachments = 0; SkippedAttachments = 0; Unavailable = 0 }
+    $seenAttachments = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $events = [Collections.Generic.List[object]]::new()
+    $detail = @{ Writer = $LogEvents; Context = @{'crawl.job.kind' = 'id'} }
+    if ($LogEvents) {
+        $detail.Events = $events
+        $detail.Context['confluence.page.id'] = [long]$JobKey.Substring(3)
+        Write-CrawlEvent 'confluence.target.started' 'DEBUG' 'Started queued work.'
+    }
+    $result = @{
+        Job = @{ Label = 'Crawl work item'; Rows = 0L; Scanned = $false; RevisionUrls = [Collections.Generic.List[string]]::new() }
+        Discovered = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        Findings = [Collections.Generic.List[object]]::new()
+        Stats = $stats
+        Events = $events
+    }
+    try { Invoke-CrawlJob $JobKey $result $result.Discovered $result.Job }
+    catch { $stats.Errors++; Write-ScanError $result.Job.Label $_ }
+    $result
+}
+
+function Start-ParallelPage($Pool, [string]$Key, [bool]$LogEvents) {
+    $worker = [PowerShell]::Create()
+    try {
+        $worker.RunspacePool = $Pool
+        [void]$worker.AddCommand('Invoke-ParallelPage').AddArgument($Key).AddArgument($LogEvents)
+        @{ Key = $Key; Worker = $worker; Timer = [Diagnostics.Stopwatch]::StartNew(); Handle = $worker.BeginInvoke() }
+    }
+    catch { $worker.Dispose(); throw }
 }
 
 if ($SelfTest) {
@@ -1882,6 +1995,12 @@ $state = $null
 $rowsWritten = 0L
 $pagesScanned = 0L
 $seedUpdate = @{ Stamp = $null; Accepted = 0; Invalid = 0 }
+$pool = $null
+$workers = [Collections.Generic.List[object]]::new()
+if ($ParallelRequests -gt 1 -and -not $PageUrl) {
+    $pacing = [hashtable]::Synchronized($pacing)
+    $requestGate = @{ Clock = [Diagnostics.Stopwatch]::StartNew(); Next = 0L; Backoff = 0L }
+}
 Start-DetailedLog
 $exitCode = 2
 try {
@@ -1890,6 +2009,7 @@ try {
         Write-CrawlEvent 'confluence.run.started' 'INFO' 'Scan started.' @{
             'crawl.mode' = $mode
             'crawl.request.interval_ms' = $RequestIntervalMs
+            'crawl.request.parallel_limit' = $ParallelRequests
             'crawl.request.jitter_ms' = $RequestJitterMs
             'crawl.attachment.limit_bytes' = $MaxAttachmentBytes
             'crawl.redact_secrets' = [bool]$RedactSecrets
@@ -1952,15 +2072,31 @@ try {
             Add-CrawlJobs $state $jobs
         }
         [Console]::Error.WriteLine("Crawl state: $($state.Completed.Count) completed work items, $($state.Pending.Count) pending.")
-        while (-not $pacing.Halted) {
-            $jobKey = Get-NextCrawlJob $state
+        while (-not $pacing.Halted -or $workers.Count) {
+            $finished = $null
+            if ($requestGate) {
+                while ($workers.Count -lt $ParallelRequests -and $state.Ready.First -and
+                    $state.Ready.First.Value.StartsWith('id:', [StringComparison]::Ordinal)) {
+                    if ($pacing.Halted) { break }
+                    if (-not $pool) { $pool = New-CrawlWorkerPool }
+                    $key = Get-NextCrawlJob $state
+                    $workers.Add((Start-ParallelPage $pool $key ([bool]$detail.Writer)))
+                }
+                if ($workers.Count) {
+                    foreach ($worker in $workers) {
+                        if ($worker.Handle.IsCompleted) { $finished = $worker; break }
+                    }
+                    if (-not $finished) { Start-Sleep -Milliseconds 25; continue }
+                }
+            }
+            $jobKey = if ($finished) { $finished.Key } elseif (-not $pacing.Halted) { Get-NextCrawlJob $state }
             if (-not $jobKey) { break }
             $detail.Context = @{}
             if ($detail.Writer) {
                 if ($jobKey -match '^(id|url|list|search):') { $detail.Context['crawl.job.kind'] = $Matches[1] }
                 if ($jobKey -match '^id:([0-9]+)$') { $detail.Context['confluence.page.id'] = [long]$Matches[1] }
-                $jobTimer = [Diagnostics.Stopwatch]::StartNew()
-                Write-CrawlEvent 'confluence.target.started' 'DEBUG' 'Started queued work.'
+                $jobTimer = if ($finished) { $finished.Timer } else { [Diagnostics.Stopwatch]::StartNew() }
+                if (-not $finished) { Write-CrawlEvent 'confluence.target.started' 'DEBUG' 'Started queued work.' }
             }
             $discovered = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
             $jobResult = @{ Label = 'Crawl work item'; Rows = 0L; Scanned = $false; RevisionUrls = [Collections.Generic.List[string]]::new() }
@@ -1969,7 +2105,28 @@ try {
             $startingUnavailable = $stats.Unavailable
             $startingAttachments = $stats.Attachments
             try {
-                Invoke-CrawlJob $jobKey $state $discovered $jobResult
+                if ($finished) {
+                    try {
+                        $result = $finished.Worker.EndInvoke($finished.Handle)
+                        if ($result.Count -ne 1 -or -not $result[0].Job) { throw 'Unexpected worker result.' }
+                        $result = $result[0]
+                    }
+                    finally {
+                        $finished.Worker.Dispose()
+                        [void]$workers.Remove($finished)
+                    }
+                    $jobResult = $result.Job
+                    $discovered = $result.Discovered
+                    foreach ($counter in $result.Stats.Keys) { $stats[$counter] += $result.Stats[$counter] }
+                    foreach ($event in $result.Events) {
+                        Write-CrawlEvent $event.Name $event.Severity $event.Body $event.Fields $event.Timestamp
+                    }
+                    if (-not $result.Stats.Errors -and -not $pacing.Halted) {
+                        foreach ($row in $result.Findings) { Write-CrawlFinding $state $row }
+                    }
+                } else {
+                    Invoke-CrawlJob $jobKey $state $discovered $jobResult
+                }
             }
             catch {
                 if ($state.StorageFailed) { throw }
@@ -2038,6 +2195,11 @@ try {
         exit 2
     }
     finally {
+        foreach ($worker in $workers) {
+            try { $worker.Worker.Stop() }
+            finally { $worker.Worker.Dispose() }
+        }
+        if ($pool) { $pool.Dispose() }
         if ($state) { Close-CrawlState $state }
     }
     [Console]::Error.WriteLine("This run committed $pagesScanned pages/posts and $rowsWritten findings. Checked $($stats.Revisions) revisions and $($stats.Attachments) certificate/key attachments.")
