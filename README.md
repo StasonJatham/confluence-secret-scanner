@@ -2,7 +2,7 @@
 
 A read-only PowerShell scanner for Confluence Data Center. It finds potential secret exposures in pages, blog posts, saved revisions, and current certificate and key attachments. It runs in Windows PowerShell 5.1 with built-in commands and writes a CSV you can open in the offline dashboard.
 
-![Offline dashboard with synthetic findings, credential charts, filters, and a results table](examples/report-screenshot.png)
+![Offline dashboard with synthetic findings, credential charts, filters, and the Context column](examples/report-screenshot.png)
 
 ## Quick start
 
