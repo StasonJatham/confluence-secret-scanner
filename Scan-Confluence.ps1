@@ -684,9 +684,20 @@ function Get-PlainText([string]$Storage) {
     [Net.WebUtility]::HtmlDecode($plain)
 }
 
+function Get-FindingContext([string]$Source, [int]$Index) {
+    if ($RedactSecrets -or -not $Source -or $Index -lt 0 -or $Index -ge $Source.Length) { return }
+    $start = [Math]::Max(0, $Index - 90)
+    $length = [Math]::Min(220, $Source.Length - $start)
+    # Keep UTF-16 surrogate pairs intact when cutting a snippet.
+    if ([char]::IsLowSurrogate($Source[$start]) -and $start -gt 0) { $start--; $length++ }
+    if ([char]::IsHighSurrogate($Source[$start + $length - 1])) { $length-- }
+    ([regex]::Replace($Source.Substring($start, $length), '\s+', ' ')).Trim()
+}
+
 function Get-TableSecrets([string]$Storage) {
     foreach ($table in [regex]::Matches($Storage, '(?is)<table\b[^>]*>(.*?)</table\s*>')) {
         $credentialColumns = @()
+        $headerCells = @()
         foreach ($row in [regex]::Matches($table.Groups[1].Value, '(?is)<tr\b[^>]*>(.*?)</tr\s*>')) {
             $cells = @(
                 foreach ($cell in [regex]::Matches($row.Groups[1].Value, '(?is)<t[dh]\b[^>]*>(.*?)</t[dh]\s*>')) {
@@ -701,6 +712,7 @@ function Get-TableSecrets([string]$Storage) {
             $allHeaders = [regex]::Matches($row.Groups[1].Value, '(?i)<th\b').Count -eq $cells.Count
             if ($labels.Count -and ($allHeaders -or ($cells -match $usernameCellLabel))) {
                 $credentialColumns = $labels
+                $headerCells = $cells
                 continue
             }
             $values = @($credentialColumns)
@@ -711,7 +723,14 @@ function Get-TableSecrets([string]$Storage) {
                 if ($secret -and $secret -notmatch $placeholder -and
                     $secret -notmatch $credentialCellLabel -and $secret -notmatch $usernameCellLabel -and
                     $secret -notmatch '[\r\n]') {
-                    [pscustomobject]@{ Rule = 'credential_assignment'; Secret = $secret }
+                    $rowText = $cells -join ' | '
+                    $index = 0
+                    if ($column -gt 0) { $index = ($cells[0..($column - 1)] -join ' | ').Length + 3 }
+                    if ($column -in $credentialColumns) {
+                        $rowText = $headerCells[$column] + ': ' + $rowText
+                        $index += $headerCells[$column].Length + 2
+                    }
+                    [pscustomobject]@{ Rule = 'credential_assignment'; Secret = $secret; Context = Get-FindingContext $rowText $index }
                 }
             }
         }
@@ -768,14 +787,14 @@ function Get-ArmoredMaterial([string]$Text) {
             '^PKCS12$' { 'pkcs12_bundle'; break }
             '^OpenVPN ' { 'openvpn_tls_key'; break }
         }
-        if ($type) { [pscustomobject]@{ Rule = $type; Secret = $match.Value } }
+        if ($type) { [pscustomobject]@{ Rule = $type; Secret = $match.Value; Context = Get-FindingContext $Text $match.Index } }
     }
 }
 
 function Get-KeyMaterial([string]$Text) {
     if ($Text.Contains('-----BEGIN ')) { Get-ArmoredMaterial $Text }
     foreach ($match in [regex]::Matches($Text, $ssh2ArmoredPublic)) {
-        [pscustomobject]@{ Rule = 'ssh_public_key'; Secret = $match.Value }
+        [pscustomobject]@{ Rule = 'ssh_public_key'; Secret = $match.Value; Context = Get-FindingContext $Text $match.Index }
     }
     foreach ($match in [regex]::Matches($Text, $sshPublic)) {
         $algorithm = $match.Groups['algorithm'].Value
@@ -789,14 +808,17 @@ function Get-KeyMaterial([string]$Text) {
             continue
         }
         $type = if ($algorithm.Contains('-cert-v01@')) { 'ssh_certificate' } else { 'ssh_public_key' }
-        [pscustomobject]@{ Rule = $type; Secret = $match.Value }
+        [pscustomobject]@{ Rule = $type; Secret = $match.Value; Context = Get-FindingContext $Text $match.Index }
     }
     foreach ($match in [regex]::Matches($Text, $encodedTls)) {
         try {
             $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($match.Groups['encoded'].Value))
         }
         catch [FormatException] { continue }
-        Get-ArmoredMaterial $decoded
+        foreach ($entry in Get-ArmoredMaterial $decoded) {
+            $entry.Context = Get-FindingContext $Text $match.Groups['encoded'].Index
+            $entry
+        }
     }
     if ($Text.Contains('"kty"')) {
         foreach ($match in [regex]::Matches($Text, $jwkObject)) {
@@ -812,7 +834,7 @@ function Get-KeyMaterial([string]$Text) {
                       ($jwk.kty -cin 'EC', 'OKP' -and $jwk.x -cmatch '\A[A-Za-z0-9_-]{16,}\z' -and $jwk.crv)) {
                 'jwk_public_key'
             }
-            if ($type) { [pscustomobject]@{ Rule = $type; Secret = $match.Value } }
+            if ($type) { [pscustomobject]@{ Rule = $type; Secret = $match.Value; Context = Get-FindingContext $Text $match.Index } }
         }
     }
 }
@@ -836,7 +858,7 @@ function Get-StructuredAuthSecrets([string]$Text) {
         }
         catch [FormatException] { continue }
         if (Get-LiteralAuthPassword $decoded) {
-            [pscustomobject]@{ Rule = 'http_basic_auth'; Secret = $encoded }
+            [pscustomobject]@{ Rule = 'http_basic_auth'; Secret = $encoded; Context = Get-FindingContext $Text ($match.Groups['encoded'].Index) }
         }
     }
 
@@ -861,7 +883,7 @@ function Get-StructuredAuthSecrets([string]$Text) {
             } elseif ($credential -match '["'']') { continue }
             if (-not $literal -and $credential -match '[\\\x60]|\$(?:[\w{(@*?#$!-])|%[A-Za-z_]\w*%') { continue }
             $password = Get-LiteralAuthPassword $credential
-            if ($password) { [pscustomobject]@{ Rule = 'curl_user_password'; Secret = $password } }
+            if ($password) { [pscustomobject]@{ Rule = 'curl_user_password'; Secret = $password; Context = Get-FindingContext $Text ($command.Groups['args'].Index + $arguments[$i].Index) } }
         }
     }
 
@@ -869,7 +891,7 @@ function Get-StructuredAuthSecrets([string]$Text) {
     foreach ($match in [regex]::Matches($Text, $netrc)) {
         $password = $match.Groups['value'].Value
         if ($password.Trim() -and $password.Trim() -notmatch $placeholder) {
-            [pscustomobject]@{ Rule = 'netrc_password'; Secret = $password }
+            [pscustomobject]@{ Rule = 'netrc_password'; Secret = $password; Context = Get-FindingContext $Text ($match.Groups['value'].Index) }
         }
     }
 }
@@ -881,7 +903,7 @@ function Get-SecretMatches([string]$Text, [string]$Raw = '') {
         $group = if ($rule -in 'bearer_token', 'credential_in_url', 'matomo_token_auth') { 1 } else { 0 }
         foreach ($source in @($Text, $Raw)) {
             foreach ($match in [regex]::Matches($source, $rules[$rule])) {
-                [pscustomobject]@{ Rule = $rule; Secret = $match.Groups[$group].Value }
+                [pscustomobject]@{ Rule = $rule; Secret = $match.Groups[$group].Value; Context = Get-FindingContext $source $match.Groups[$group].Index }
             }
         }
     }
@@ -890,7 +912,7 @@ function Get-SecretMatches([string]$Text, [string]$Raw = '') {
             $secret = if ($pattern -eq $assignment) { Get-AssignmentValue $Text $match }
                       else { $match.Groups['value'].Value.Trim() }
             if ($secret -and $secret -notmatch $placeholder) {
-                [pscustomobject]@{ Rule = 'credential_assignment'; Secret = $secret }
+                [pscustomobject]@{ Rule = 'credential_assignment'; Secret = $secret; Context = Get-FindingContext $Text $match.Groups['value'].Index }
             }
         }
     }
@@ -936,7 +958,7 @@ function Get-SecretMatches([string]$Text, [string]$Raw = '') {
                     }
                     if ($entropy -le $provider.Entropy) { continue }
                 }
-                [pscustomobject]@{ Rule = $provider.Name; Secret = $secret }
+                [pscustomobject]@{ Rule = $provider.Name; Secret = $secret; Context = Get-FindingContext $source $match.Index }
             }
         }
     }
@@ -1113,6 +1135,7 @@ function Get-AttachmentFindings([long]$PageId) {
                     url = $url.AbsoluteUri
                     responsible_user = $editor.Name
                     email = $editor.Email
+                    context = Get-FindingContext ("{0} | {1}" -f $attachment.title, $entry.Rule) 0
                 }
             }
         }
@@ -1230,6 +1253,7 @@ function Get-PageFindings($Current, [long]$PageId, $Discovered, $JobResult) {
                 url = $url
                 responsible_user = $editor.Name
                 email = $editor.Email
+                context = $entry.Context
             }
         }
     }
@@ -1445,7 +1469,9 @@ function Open-CrawlState([string]$JournalPath, [string]$CsvPath, [Collections.ID
     $delimiter = [char]$Config['Delimiter']
     if ($delimiter -in [char]0, [char]10, [char]13, [char]34) { throw 'Unsupported CSV delimiter.' }
     $encoding = [Text.UTF8Encoding]::new($true, $true)
-    $header = '"secret","rule","url","responsible_user","email"'.Replace(',', [string]$delimiter)
+    $legacyColumns = 'secret', 'rule', 'url', 'responsible_user', 'email'
+    $columns = $legacyColumns + 'context'
+    $header = '"' + ($columns -join ('"' + $delimiter + '"')) + '"'
     $headerBytes = [byte[]]($encoding.GetPreamble() + $encoding.GetBytes($header + [char]13 + [char]10))
 
     $settings = [ordered]@{ CsvPath = $CsvPath }
@@ -1455,9 +1481,9 @@ function Open-CrawlState([string]$JournalPath, [string]$CsvPath, [Collections.ID
         if ($key -ne 'CsvPath') { $settings[$key] = $Config[$key] }
     }
     $signature = ConvertTo-Json -InputObject $settings -Depth 4 -Compress
-    $initialRecord = [ordered]@{ Schema = 1; Config = $signature }
+    $initialRecord = [ordered]@{ Schema = 2; Config = $signature }
     $state = @{
-        Encoding = $encoding; Delimiter = $delimiter; CommittedCsvLength = [long]$headerBytes.Length
+        Encoding = $encoding; Delimiter = $delimiter; Columns = $columns; CommittedCsvLength = [long]$headerBytes.Length
         CsvHeaderLength = [long]$headerBytes.Length; SkippedAttachments = 0L; Unavailable = 0L
         Pending = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
         Completed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -1476,8 +1502,14 @@ function Open-CrawlState([string]$JournalPath, [string]$CsvPath, [Collections.ID
             try { $first = ConvertFrom-Json -InputObject $headerReader.ReadLine() -ErrorAction Stop }
             catch { throw 'Crawl state header is invalid. The file was left intact.' }
             finally { $headerReader.Dispose() }
-            if ($first.Schema -ne 1 -or $first.Config -cne $signature) {
+            if ($first.Schema -notin 1, 2 -or $first.Config -cne $signature) {
                 throw 'Crawl state belongs to a different configuration. Choose a new state file and CSV.'
+            }
+            if ($first.Schema -eq 1) {
+                $state.Columns = $legacyColumns
+                $header = '"' + ($legacyColumns -join ('"' + $delimiter + '"')) + '"'
+                $headerBytes = [byte[]]($encoding.GetPreamble() + $encoding.GetBytes($header + [char]13 + [char]10))
+                $state.CsvHeaderLength = $state.CommittedCsvLength = [long]$headerBytes.Length
             }
         } elseif ($state.Journal.Length -gt 0) {
             $expected = $encoding.GetBytes((ConvertTo-Json -InputObject $initialRecord -Depth 5 -Compress) + [char]10)
@@ -1633,7 +1665,7 @@ function Write-CrawlFinding($State, $Row) {
         return
     }
     $csvRow = [ordered]@{}
-    foreach ($name in 'secret', 'rule', 'url', 'responsible_user', 'email') {
+    foreach ($name in $State.Columns) {
         $value = $Row.$name
         if ($value -match '\A(?:[\t\r\n]|\s*[=+\-@\uff1d\uff0b\uff0d\uff20])') { $value = "'" + $value }
         $csvRow[$name] = $value
@@ -1833,6 +1865,13 @@ function Start-ParallelPage($Pool, [string]$Key, [bool]$LogEvents) {
 }
 
 if ($SelfTest) {
+    $contextFixture = 'Demo configuration: Password: synthetic-only'
+    $contextMatch = @(Get-SecretMatches $contextFixture | Where-Object { $_.Rule -eq 'credential_assignment' })
+    $expectedContext = if (-not $RedactSecrets) { $contextFixture }
+    if ($contextMatch.Count -ne 1 -or $contextMatch[0].Context -cne $expectedContext) {
+        throw 'Self-test failed: contextual finding.'
+    }
+
     $detail.Writer = [IO.StringWriter]::new()
     $detail.RunId = 'self-test'
     try {

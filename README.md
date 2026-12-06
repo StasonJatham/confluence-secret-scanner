@@ -38,12 +38,12 @@ This checks the specified page, its history, and its eligible attachments. The c
 | Output | Contents |
 | --- | --- |
 | Console | Live progress and red findings in an interactive console |
-| `findings.csv` | `secret`, `rule`, `url`, `responsible_user`, and `email` |
+| `findings.csv` | `secret`, `rule`, `url`, `responsible_user`, `email`, and `context` |
 | `findings.csv.state.jsonl` | Crawl checkpoints, including full page and revision URLs for completed pages |
 
 Keep the CSV and state journal together. Restart with the same settings to resume from the saved checkpoint. The scanner reads seed files at startup, so add new URLs before restarting. Choose new output and state paths for a fresh crawl.
 
-The CSV includes matched values by default. Use `-RedactSecrets` with a new report to mask them. Treat CSVs, state journals, seed lists, and scripts containing tokens as sensitive.
+New CSVs include matched values and an unredacted excerpt from the source revision by default. Attachment findings show the filename and detected type. Use `-RedactSecrets` with a new report to mask matched values and leave the context column empty. Existing crawls can resume with their original CSV format. Treat CSVs, state journals, seed lists, and scripts containing tokens as sensitive.
 
 Exit codes are `0` for no findings, `1` for findings, and `2` for an incomplete scan or error. See the console summary for unavailable targets and skipped attachments.
 
@@ -58,9 +58,9 @@ Detailed logging is off by default. When enabled without a path, it writes a tim
 
 ## Offline dashboard
 
-Open the dashboard in your browser and select the findings CSV. Use search, filters, and charts to review the findings. Choose **English** or **Deutsch** in the header. **Show secrets** toggles the secret column, which is visible by default. [Open report.html](report.html)
+Open the dashboard in your browser and select the findings CSV. Use search, filters, and charts to review the findings. Choose **English** or **Deutsch** in the header. **Show secrets** toggles both the secret and context columns, which are visible by default. Context is searchable while shown. [Open report.html](report.html)
 
-Use your browser’s **Print** or **Save as PDF** to export the charts and current results page. Turn off **Show secrets** first to omit the secret column.
+Use your browser’s **Print** or **Save as PDF** to export the charts and current results page. Turn off **Show secrets** first to omit secrets and context.
 
 ## Detection coverage
 
